@@ -49,6 +49,8 @@ type app struct {
 	lanRemoteStates  map[string]lansync.PeerState
 	lanActivePeerID  string
 	lanSuppressUntil time.Time
+	lanHandoff       task
+	lanHandoffPaused bool
 	lanError         string
 	lanStatus        string
 	pairDialog       *pairDialogState

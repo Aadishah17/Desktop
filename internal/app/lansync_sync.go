@@ -92,6 +92,7 @@ func (a *app) submitPairCode() {
 		a.refresh()
 		return
 	}
+	a.lanHandoff.stop()
 	a.settings.PairedPeerID = id
 	a.settings.PairedPeerPin = fingerprint
 	a.settings.PairedPeerName = ""
@@ -104,6 +105,7 @@ func (a *app) submitPairCode() {
 }
 
 func (a *app) unpairLAN() {
+	a.lanHandoff.stop()
 	if a.lan != nil {
 		_ = a.lan.SetPairedPeer("", "")
 		a.lanPeers = a.lan.Peers()

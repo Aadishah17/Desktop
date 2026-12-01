@@ -192,6 +192,14 @@ func (p *Player) Pause() {
 	}
 }
 
+// PauseAfterStreamChange waits for an in-progress stream start, seek or speed change.
+// The caller cancels pending stream work before calling it.
+func (p *Player) PauseAfterStreamChange() {
+	p.ctl.Lock()
+	defer p.ctl.Unlock()
+	p.Pause()
+}
+
 func (p *Player) Toggle() {
 	p.mu.Lock()
 	defer p.mu.Unlock()

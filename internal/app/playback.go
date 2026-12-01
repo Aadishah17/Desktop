@@ -59,7 +59,7 @@ type playback struct {
 
 	suspendedWhilePlaying bool
 
-	resumeID        string
+	resumeID         string
 	episodes         []playstate.Episode
 	episodesHydrated map[string]bool
 	episodeProgress  *episodeProgressSync
@@ -181,6 +181,7 @@ func (a *app) startTrack(item youtube.MusicItem, automatic bool) {
 }
 
 func (a *app) startTrackNow(item youtube.MusicItem, startAt time.Duration, changed bool) {
+	a.lanHandoffPaused = false
 	a.streamAudio(item, startAt, changed)
 	a.afterEnter(item, changed)
 }
@@ -421,7 +422,7 @@ func (a *app) poll() {
 		a.followed(tag)
 		return
 	}
-	if failure := a.player.Failure(); failure != "" {
+	if failure := a.player.Failure(); failure != "" && !a.lanHandoffPaused {
 		if a.stream.busy() {
 			return
 		}
@@ -612,7 +613,9 @@ func (a *app) resumeLocal() {
 	if a.starting() || a.player.Playing() {
 		return
 	}
-	if a.playErr != "" || !a.player.Active() || a.player.Ended() {
+	restart := a.lanHandoffPaused && a.player.Failure() != ""
+	a.lanHandoffPaused = false
+	if restart || a.playErr != "" || !a.player.Active() || a.player.Ended() {
 		if a.current.VideoID != "" {
 			a.startLocal(a.current)
 		}

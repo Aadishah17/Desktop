@@ -1,7 +1,10 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -9,6 +12,103 @@ import (
 	"github.com/EchoMusicApp/Echo-Music/internal/settings"
 	"github.com/EchoMusicApp/Echo-Music/internal/youtube"
 )
+
+type echoConnectHandoffReceiver struct {
+	lansync.Handler
+	accept func(lansync.HandoffPayload, func() bool) lansync.PeerState
+}
+
+func (*echoConnectHandoffReceiver) GetState(func() bool) lansync.PeerState {
+	return lansync.PeerState{DeviceID: "phone-test"}
+}
+
+func (r *echoConnectHandoffReceiver) ApplyHandoff(payload lansync.HandoffPayload, authorized func() bool) lansync.PeerState {
+	return r.accept(payload, authorized)
+}
+
+func (*echoConnectHandoffReceiver) OnPeersChanged([]lansync.Peer) {}
+
+func TestEchoConnectUnpairAfterHandoffAcceptedLeavesSourcePaused(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+	tone := filepath.Join(t.TempDir(), "tone.wav")
+	if out, err := exec.Command(ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=duration=30", tone).CombinedOutput(); err != nil {
+		t.Fatalf("making a tone: %v: %s", err, out)
+	}
+	a := newTestApp(t)
+	t.Cleanup(a.player.Stop)
+	a.current = youtube.MusicItem{VideoID: "playing-track"}
+	if err := a.player.Play(tone); err != nil || !a.player.Playing() {
+		t.Fatalf("starting source playback: %v", err)
+	}
+
+	handler := &echoConnectHandoffReceiver{}
+	receiver, err := lansync.NewManager("phone-test", "Phone", "android", t.TempDir(), handler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.lan, err = lansync.NewManager("desktop-test", "Desktop", "desktop", t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiverID, receiverPin, err := lansync.ParsePairingCode(receiver.PairingCode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	senderID, senderPin, err := lansync.ParsePairingCode(a.lan.PairingCode())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.lan.SetPairedPeer(receiverID, receiverPin); err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.SetPairedPeer(senderID, senderPin); err != nil {
+		t.Fatal(err)
+	}
+	a.settings.PairedPeerID, a.settings.PairedPeerPin = receiverID, receiverPin
+	accepted := make(chan bool, 1)
+	handler.accept = func(payload lansync.HandoffPayload, authorized func() bool) lansync.PeerState {
+		if !authorized() || len(payload.Items) != 1 || payload.Items[0].VideoID != "playing-track" || !payload.PlayImmediately {
+			t.Errorf("receiver got an invalid handoff: %+v", payload)
+			return lansync.PeerState{}
+		}
+		accepted <- a.player.Playing()
+		// Unpair after accepting playback, but before the receiver can send its reply.
+		if err := receiver.SetPairedPeer("", ""); err != nil {
+			t.Error(err)
+		}
+		return lansync.PeerState{DeviceID: receiverID, Playing: true}
+	}
+	if err := receiver.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(receiver.Stop)
+	if err := a.lan.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(a.lan.Stop)
+	peer := lansync.Peer{ID: receiverID, Host: "127.0.0.1", Port: receiver.Port()}
+
+	a.sendHandoffToPeer(peer)
+
+	select {
+	case sourcePlaying := <-accepted:
+		if sourcePlaying {
+			t.Error("the source was still playing when the receiver accepted playback")
+		}
+	default:
+		t.Fatalf("the receiver did not accept the handoff: %s", a.lanStatus)
+	}
+	if a.lanStatus != "Could not confirm the playback handoff." {
+		t.Fatalf("expected the revoked reply to fail, got %q", a.lanStatus)
+	}
+	a.unpairLAN()
+	if !a.player.Paused() || a.lanHandoff.busy() || a.lanActivePeerID != "" {
+		t.Fatal("a lost reply must leave the source paused without attaching the remote controller")
+	}
+}
 
 func TestEchoConnectBundleKeepsSessionLocal(t *testing.T) {
 	a := &app{

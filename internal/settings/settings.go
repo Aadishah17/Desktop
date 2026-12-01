@@ -74,7 +74,7 @@ type Settings struct {
 	DeviceName         string            `json:"deviceName,omitempty"`
 	PairedPeerID       string            `json:"pairedPeerId,omitempty"`
 	PairedPeerName     string            `json:"pairedPeerName,omitempty"`
-	PairToken          string            `json:"pairToken,omitempty"`
+	PairedPeerPin      string            `json:"pairedPeerFingerprint,omitempty"`
 }
 
 type TrayMark string

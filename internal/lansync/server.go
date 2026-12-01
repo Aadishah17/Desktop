@@ -1,17 +1,18 @@
 package lansync
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -89,39 +90,6 @@ type EpisodesSyncPayload struct {
 	Episodes []EpisodeDTO `json:"episodes"`
 }
 
-// PairStartPayload is sent by Android when the user selects a Desktop peer to pair with.
-type PairStartPayload struct {
-	DeviceID    string `json:"deviceId"`
-	DeviceName  string `json:"deviceName"`
-	Platform    string `json:"platform"`
-	Host        string `json:"host,omitempty"`
-	Port        int    `json:"port,omitempty"`
-	ExpiresAtMs int64  `json:"expiresAtMs"`
-}
-
-// PairVerifyRequest is sent to POST /v1/pair/verify with the 6-digit pairing code.
-type PairVerifyRequest struct {
-	DeviceID   string `json:"deviceId"`
-	DeviceName string `json:"deviceName"`
-	Code       string `json:"code"`
-}
-
-// PairVerifyResponse is returned by POST /v1/pair/verify.
-type PairVerifyResponse struct {
-	OK        bool   `json:"ok"`
-	PairToken string `json:"pairToken,omitempty"`
-	Error     string `json:"error,omitempty"`
-}
-
-// AccountSyncDTO carries the Google / YouTube Music session cookie & metadata between paired devices.
-type AccountSyncDTO struct {
-	Cookie        string `json:"cookie,omitempty"`
-	Name          string `json:"name,omitempty"`
-	Email         string `json:"email,omitempty"`
-	ChannelHandle string `json:"channelHandle,omitempty"`
-	UpdatedAtMs   int64  `json:"updatedAtMs,omitempty"`
-}
-
 // PlaylistSyncDTO represents a local or Spotify playlist synced between paired devices.
 type PlaylistSyncDTO struct {
 	SyncID      string     `json:"syncId"`
@@ -137,24 +105,20 @@ type SyncBundle struct {
 	SenderID         string            `json:"senderId"`
 	SenderName       string            `json:"senderName"`
 	SentAtMs         int64             `json:"sentAtMs"`
-	GoogleAccount    *AccountSyncDTO   `json:"googleAccount,omitempty"`
 	LocalPlaylists   []PlaylistSyncDTO `json:"localPlaylists,omitempty"`
 	SpotifyPlaylists []PlaylistSyncDTO `json:"spotifyPlaylists,omitempty"`
 	Episodes         []EpisodeDTO      `json:"episodes,omitempty"`
 }
 
 // Handler bridges the LAN Sync HTTP server to the host app's main-thread state.
+// Check authorized on the main thread before reading or changing protected state.
 type Handler interface {
-	GetState() PeerState
-	ApplyControl(cmd ControlCommand) PeerState
-	ApplyHandoff(payload HandoffPayload) PeerState
-	MergeEpisodes(episodes []EpisodeDTO) []EpisodeDTO
+	GetState(authorized func() bool) PeerState
+	ApplyControl(cmd ControlCommand, authorized func() bool) PeerState
+	ApplyHandoff(payload HandoffPayload, authorized func() bool) PeerState
+	MergeEpisodes(episodes []EpisodeDTO, authorized func() bool) []EpisodeDTO
 	OnPeersChanged(peers []Peer)
-	OnPairStart(req PairStartPayload)
-	OnPairVerify(req PairVerifyRequest) PairVerifyResponse
-	OnUnpair(deviceID string)
-	BuildSyncBundle() SyncBundle
-	ApplySyncBundle(bundle SyncBundle) SyncBundle
+	ApplySyncBundle(bundle SyncBundle, authorized func() bool) SyncBundle
 }
 
 type Manager struct {
@@ -162,19 +126,25 @@ type Manager struct {
 	deviceName string
 	platform   string
 	handler    Handler
+	identity   tls.Certificate
 
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	srv    *http.Server
-	ln     net.Listener
-	mdns   *mdnsService
-	port   int
-	client *http.Client
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	srv          *http.Server
+	ln           net.Listener
+	mdns         *mdnsService
+	port         int
+	pair         peerPin
+	pairRevision uint64
+	usb          *Peer
 }
 
-func NewManager(deviceID, deviceName, platform string, handler Handler) *Manager {
+func NewManager(deviceID, deviceName, platform, identityDir string, handler Handler) (*Manager, error) {
 	if deviceID == "" {
 		deviceID = randomHexID()
+	}
+	if !validDeviceID(deviceID) {
+		return nil, fmt.Errorf("invalid Echo Connect device ID")
 	}
 	if strings.TrimSpace(deviceName) == "" {
 		deviceName = defaultDeviceName()
@@ -182,17 +152,48 @@ func NewManager(deviceID, deviceName, platform string, handler Handler) *Manager
 	if platform == "" {
 		platform = "desktop"
 	}
+	identity, err := loadIdentity(identityDir)
+	if err != nil {
+		return nil, fmt.Errorf("load Echo Connect identity: %w", err)
+	}
 	return &Manager{
 		deviceID:   deviceID,
 		deviceName: deviceName,
 		platform:   platform,
 		handler:    handler,
-		client:     &http.Client{Timeout: 5 * time.Second},
-	}
+		identity:   identity,
+	}, nil
 }
 
 func (m *Manager) DeviceID() string   { return m.deviceID }
 func (m *Manager) DeviceName() string { return m.deviceName }
+
+func (m *Manager) PairingCode() string {
+	fingerprint := sha256.Sum256(m.identity.Certificate[0])
+	return pairingPrefix + ":" + m.deviceID + ":" + hex.EncodeToString(fingerprint[:])
+}
+
+func (m *Manager) SetPairedPeer(deviceID, fingerprint string) error {
+	var pair peerPin
+	if deviceID != "" || fingerprint != "" {
+		var err error
+		pair, err = newPeerPin(deviceID, fingerprint)
+		if err != nil {
+			return err
+		}
+		if pair.id == m.deviceID || pair.fingerprint == sha256.Sum256(m.identity.Certificate[0]) {
+			return fmt.Errorf("enter the other device's Echo Connect pairing code")
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.pair != pair {
+		m.pair = pair
+		m.pairRevision++
+		m.usb = nil
+	}
+	return nil
+}
 
 func (m *Manager) Port() int {
 	m.mu.Lock()
@@ -227,24 +228,10 @@ func (m *Manager) Start(parent context.Context) error {
 		port = tcpAddr.Port
 	}
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/v1/state", m.handleState)
-	mux.HandleFunc("/v1/control", m.handleControl)
-	mux.HandleFunc("/v1/handoff", m.handleHandoff)
-	mux.HandleFunc("/v1/episodes/sync", m.handleEpisodesSync)
-	mux.HandleFunc("/v1/pair/start", m.handlePairStart)
-	mux.HandleFunc("/v1/pair/verify", m.handlePairVerify)
-	mux.HandleFunc("/v1/pair/unpair", m.handlePairUnpair)
-	mux.HandleFunc("/v1/sync", m.handleSync)
-
-	srv := &http.Server{
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
-
-	mdns := newMDNSService(m.deviceID, m.deviceName, m.platform, port, func(peers []Peer) {
-		if m.handler != nil {
-			m.handler.OnPeersChanged(peers)
+	srv := m.newServer(ctx)
+	mdns := newMDNSService(m.deviceID, m.deviceName, m.platform, port, func([]Peer) {
+		if m.handler != nil && ctx.Err() == nil {
+			m.handler.OnPeersChanged(m.Peers())
 		}
 	})
 
@@ -256,14 +243,15 @@ func (m *Manager) Start(parent context.Context) error {
 	m.mu.Unlock()
 
 	go func() {
-		_ = srv.Serve(ln)
+		_ = srv.Serve(tls.NewListener(ln, srv.TLSConfig))
 	}()
 
 	if err := mdns.Start(ctx); err != nil {
-		// HTTP server still works even if multicast socket failed in restricted sandboxes.
+		// Paired peers can still reach the TLS server over USB without multicast.
 		_ = err
 	}
 	go m.adbBridgeLoop(ctx, port)
+	go m.usbDiscoveryLoop(ctx)
 	return nil
 }
 
@@ -271,12 +259,23 @@ func findADBPath() string {
 	if p, err := exec.LookPath("adb"); err == nil {
 		return p
 	}
-	candidates := []string{
-		"/opt/homebrew/bin/adb",
-		"/usr/local/bin/adb",
+	name := "adb"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	candidates := []string{"/opt/homebrew/bin/adb", "/usr/local/bin/adb"}
+	for _, dir := range []string{os.Getenv("ANDROID_HOME"), os.Getenv("ANDROID_SDK_ROOT")} {
+		if dir != "" {
+			candidates = append(candidates, filepath.Join(dir, "platform-tools", name))
+		}
+	}
+	if dir := os.Getenv("LOCALAPPDATA"); runtime.GOOS == "windows" && dir != "" {
+		candidates = append(candidates, filepath.Join(dir, "Android", "Sdk", "platform-tools", name))
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		candidates = append(candidates, home+"/Library/Android/sdk/platform-tools/adb")
+		candidates = append(candidates,
+			filepath.Join(home, "Library", "Android", "sdk", "platform-tools", name),
+			filepath.Join(home, "Android", "Sdk", "platform-tools", name))
 	}
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
@@ -294,6 +293,9 @@ func (m *Manager) adbBridgeLoop(ctx context.Context, desktopPort int) {
 		return
 	}
 	syncTunnels := func() {
+		if m.currentPair().id == "" {
+			return
+		}
 		if desktopPort > 0 {
 			cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			_ = proc.Command(cctx, adbPath, "reverse", fmt.Sprintf("tcp:%d", desktopPort), fmt.Sprintf("tcp:%d", desktopPort)).Run()
@@ -302,13 +304,6 @@ func (m *Manager) adbBridgeLoop(ctx context.Context, desktopPort int) {
 		cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_ = proc.Command(cctx, adbPath, "forward", fmt.Sprintf("tcp:%d", preferredAndroidPort), fmt.Sprintf("tcp:%d", preferredAndroidPort)).Run()
 		cancel()
-		for _, p := range m.Peers() {
-			if p.Platform == "android" && p.Port > 0 && p.Port != preferredAndroidPort {
-				cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-				_ = proc.Command(cctx, adbPath, "forward", fmt.Sprintf("tcp:%d", p.Port), fmt.Sprintf("tcp:%d", p.Port)).Run()
-				cancel()
-			}
-		}
 	}
 	syncTunnels()
 	ticker := time.NewTicker(10 * time.Second)
@@ -330,10 +325,12 @@ func (m *Manager) Stop() {
 	ln := m.ln
 	mdns := m.mdns
 	m.cancel = nil
+	m.pairRevision++
 	m.srv = nil
 	m.ln = nil
 	m.mdns = nil
 	m.port = 0
+	m.usb = nil
 	m.mu.Unlock()
 
 	if cancel != nil {
@@ -343,9 +340,7 @@ func (m *Manager) Stop() {
 		mdns.Stop()
 	}
 	if srv != nil {
-		ctx, c := context.WithTimeout(context.Background(), time.Second)
-		_ = srv.Shutdown(ctx)
-		c()
+		_ = srv.Close()
 	}
 	if ln != nil {
 		_ = ln.Close()
@@ -355,229 +350,90 @@ func (m *Manager) Stop() {
 func (m *Manager) Peers() []Peer {
 	m.mu.Lock()
 	mdns := m.mdns
+	usb := m.usb
 	m.mu.Unlock()
-	if mdns == nil {
-		return nil
+	var peers []Peer
+	if mdns != nil {
+		peers = mdns.Peers()
 	}
-	peers := mdns.Peers()
+	if usb != nil {
+		discovered := false
+		for _, p := range peers {
+			discovered = discovered || p.ID == usb.ID
+		}
+		if !discovered {
+			peers = append(peers, *usb)
+		}
+	}
 	sort.Slice(peers, func(i, j int) bool {
 		return strings.ToLower(peers[i].Name) < strings.ToLower(peers[j].Name)
 	})
 	return peers
 }
 
-func (m *Manager) handleState(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleState(w http.ResponseWriter, r *http.Request, auth requestAuthorization) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, m.handler.GetState())
+	auth.writeReply(w, m.handler.GetState(auth.valid))
 }
 
-func (m *Manager) handleControl(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleControl(w http.ResponseWriter, r *http.Request, auth requestAuthorization) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var cmd ControlCommand
-	if err := decodeJSONBody(r.Body, &cmd); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !auth.decodeRequest(w, r, &cmd) {
 		return
 	}
-	writeJSON(w, m.handler.ApplyControl(cmd))
+	if cmd.ControllerPeerID != "" && cmd.ControllerPeerID != auth.peerID {
+		http.Error(w, "wrong Echo Connect peer", http.StatusForbidden)
+		return
+	}
+	auth.writeReply(w, m.handler.ApplyControl(cmd, auth.valid))
 }
 
-func (m *Manager) handleHandoff(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleHandoff(w http.ResponseWriter, r *http.Request, auth requestAuthorization) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var payload HandoffPayload
-	if err := decodeJSONBody(r.Body, &payload); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !auth.decodeRequest(w, r, &payload) {
 		return
 	}
-	writeJSON(w, m.handler.ApplyHandoff(payload))
+	auth.writeReply(w, m.handler.ApplyHandoff(payload, auth.valid))
 }
 
-func (m *Manager) handleEpisodesSync(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleEpisodesSync(w http.ResponseWriter, r *http.Request, auth requestAuthorization) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var payload EpisodesSyncPayload
-	if err := decodeJSONBody(r.Body, &payload); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !auth.decodeRequest(w, r, &payload) {
 		return
 	}
-	merged := m.handler.MergeEpisodes(payload.Episodes)
-	writeJSON(w, EpisodesSyncPayload{Episodes: merged})
+	merged := m.handler.MergeEpisodes(payload.Episodes, auth.valid)
+	auth.writeReply(w, EpisodesSyncPayload{Episodes: merged})
 }
 
-func (m *Manager) handlePairStart(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var payload PairStartPayload
-	if err := decodeJSONBody(r.Body, &payload); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	m.handler.OnPairStart(payload)
-	writeJSON(w, map[string]any{"ok": true})
-}
-
-func (m *Manager) handlePairVerify(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var req PairVerifyRequest
-	if err := decodeJSONBody(r.Body, &req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-	writeJSON(w, m.handler.OnPairVerify(req))
-}
-
-func (m *Manager) handlePairUnpair(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	var payload struct {
-		DeviceID string `json:"deviceId"`
-	}
-	_ = decodeJSONBody(r.Body, &payload)
-	m.handler.OnUnpair(payload.DeviceID)
-	writeJSON(w, map[string]any{"ok": true})
-}
-
-func (m *Manager) handleSync(w http.ResponseWriter, r *http.Request) {
+func (m *Manager) handleSync(w http.ResponseWriter, r *http.Request, auth requestAuthorization) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 	var bundle SyncBundle
-	if err := decodeJSONBody(r.Body, &bundle); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+	if !auth.decodeRequest(w, r, &bundle) {
 		return
 	}
-	reply := m.handler.ApplySyncBundle(bundle)
-	writeJSON(w, reply)
-}
-
-// --- Client RPCs ---
-
-func (m *Manager) FetchState(ctx context.Context, peer Peer) (PeerState, error) {
-	pCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
-	out, err := m.fetchStateURL(pCtx, peer.BaseURL()+"/v1/state")
-	cancel()
-	if err != nil && peer.Host != "127.0.0.1" && peer.Port > 0 {
-		fbCtx, fbCancel := context.WithTimeout(context.Background(), 2*time.Second)
-		fb, fbErr := m.fetchStateURL(fbCtx, fmt.Sprintf("http://127.0.0.1:%d/v1/state", peer.Port))
-		fbCancel()
-		if fbErr == nil {
-			return fb, nil
-		}
+	if bundle.SenderID != auth.peerID {
+		http.Error(w, "wrong Echo Connect peer", http.StatusForbidden)
+		return
 	}
-	return out, err
-}
-
-func (m *Manager) fetchStateURL(ctx context.Context, url string) (PeerState, error) {
-	var out PeerState
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return out, err
-	}
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return out, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return out, fmt.Errorf("peer returned %s", resp.Status)
-	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&out)
-	return out, err
-}
-
-func (m *Manager) SendControl(ctx context.Context, peer Peer, cmd ControlCommand) (PeerState, error) {
-	var out PeerState
-	err := m.postJSONWithFallback(ctx, peer, "/v1/control", cmd, &out)
-	return out, err
-}
-
-func (m *Manager) SendHandoff(ctx context.Context, peer Peer, payload HandoffPayload) (PeerState, error) {
-	var out PeerState
-	err := m.postJSONWithFallback(ctx, peer, "/v1/handoff", payload, &out)
-	return out, err
-}
-
-func (m *Manager) SyncEpisodes(ctx context.Context, peer Peer, episodes []EpisodeDTO) ([]EpisodeDTO, error) {
-	var out EpisodesSyncPayload
-	err := m.postJSONWithFallback(ctx, peer, "/v1/episodes/sync", EpisodesSyncPayload{Episodes: episodes}, &out)
-	return out.Episodes, err
-}
-
-func (m *Manager) SendPairStart(ctx context.Context, peer Peer, req PairStartPayload) error {
-	return m.postJSONWithFallback(ctx, peer, "/v1/pair/start", req, nil)
-}
-
-func (m *Manager) SendPairVerify(ctx context.Context, peer Peer, req PairVerifyRequest) (PairVerifyResponse, error) {
-	var out PairVerifyResponse
-	err := m.postJSONWithFallback(ctx, peer, "/v1/pair/verify", req, &out)
-	return out, err
-}
-
-func (m *Manager) SendUnpair(ctx context.Context, peer Peer, deviceID string) error {
-	return m.postJSONWithFallback(ctx, peer, "/v1/pair/unpair", map[string]string{"deviceId": deviceID}, nil)
-}
-
-func (m *Manager) SendSync(ctx context.Context, peer Peer, bundle SyncBundle) (SyncBundle, error) {
-	var out SyncBundle
-	err := m.postJSONWithFallback(ctx, peer, "/v1/sync", bundle, &out)
-	return out, err
-}
-
-func (m *Manager) postJSONWithFallback(ctx context.Context, peer Peer, path string, body any, out any) error {
-	pCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
-	err := m.postJSON(pCtx, peer.BaseURL()+path, body, out)
-	cancel()
-	if err != nil && peer.Host != "127.0.0.1" && peer.Port > 0 {
-		fbCtx, fbCancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-		fbErr := m.postJSON(fbCtx, fmt.Sprintf("http://127.0.0.1:%d%s", peer.Port, path), body, out)
-		fbCancel()
-		if fbErr == nil {
-			return nil
-		}
-	}
-	return err
-}
-
-func (m *Manager) postJSON(ctx context.Context, url string, body any, out any) error {
-	raw, err := json.Marshal(body)
-	if err != nil {
-		return err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := m.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("peer returned %s", resp.Status)
-	}
-	if out == nil {
-		return nil
-	}
-	return json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(out)
+	auth.writeReply(w, m.handler.ApplySyncBundle(bundle, auth.valid))
 }
 
 // MergeEpisodeLists merges local and remote podcast episode progress slices, preferring finished
@@ -645,15 +501,6 @@ func firstNonEmpty(a, b string) string {
 		return a
 	}
 	return b
-}
-
-func decodeJSONBody(body io.Reader, dst any) error {
-	return json.NewDecoder(io.LimitReader(body, 4<<20)).Decode(dst)
-}
-
-func writeJSON(w http.ResponseWriter, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(v)
 }
 
 func randomHexID() string {

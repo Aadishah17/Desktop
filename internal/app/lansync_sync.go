@@ -2,11 +2,8 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -21,123 +18,18 @@ import (
 	"github.com/EchoMusicApp/Echo-Music/internal/youtube"
 )
 
-type hostPairState struct {
-	open      bool
-	peer      lansync.Peer
-	code      string
-	expiresAt time.Time
+type pairDialogState struct {
+	open bool
+	code string
+	err  string
 }
 
-func randomSixDigitCode() string {
-	n, err := rand.Int(rand.Reader, big.NewInt(900000))
-	if err != nil {
-		return "482910"
-	}
-	return fmt.Sprintf("%06d", 100000+n.Int64())
-}
-
-func randomPairToken() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
-func (a *app) startDesktopPairing(peer lansync.Peer) {
+func (a *app) showLANPairing() {
 	if a.lan == nil {
 		return
 	}
-	code := randomSixDigitCode()
-	exp := time.Now().Add(60 * time.Second)
-	hp := &hostPairState{
-		open:      true,
-		peer:      peer,
-		code:      code,
-		expiresAt: exp,
-	}
-	a.hostPair = hp
-	mgr := a.lan
-	req := lansync.PairStartPayload{
-		DeviceID:    mgr.DeviceID(),
-		DeviceName:  mgr.DeviceName(),
-		Platform:    "desktop",
-		Port:        mgr.Port(),
-		ExpiresAtMs: exp.UnixMilli(),
-	}
-	a.run(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-		_ = mgr.SendPairStart(ctx, peer, req)
-		cancel()
-	})
+	a.pairDialog = &pairDialogState{open: true}
 	a.refresh()
-}
-
-func (a *app) hostPairDialog(c *ui.Context) {
-	hp := a.hostPair
-	if hp == nil {
-		return
-	}
-	if !hp.open {
-		a.hostPair = nil
-		return
-	}
-	if time.Now().After(hp.expiresAt) {
-		// Auto-refresh 6-digit code every 60s
-		a.startDesktopPairing(hp.peer)
-		return
-	}
-	sc := m3.Of(c).Scheme
-	m3.Dialog(c, &hp.open, 420, func() {
-		m3.EmphasizedText(c, m3.HeadlineSmall, "Pair with "+hp.peer.Name)
-		m3.Text(c, m3.BodyMedium, "Enter this 6-digit code in the popup on "+hp.peer.Name+" to bind devices and sync.").TextColor(sc.OnSurfaceVariant)
-		spaced := hp.code[:3] + " " + hp.code[3:]
-		m3.EmphasizedText(c, m3.DisplaySmall, spaced).TextColor(sc.Primary)
-		rem := max(0, int(time.Until(hp.expiresAt).Seconds()))
-		m3.Text(c, m3.LabelMedium, fmt.Sprintf("Refreshes in %ds", rem)).TextColor(sc.OnSurfaceVariant)
-		ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-			if m3.Button(c, m3.ButtonSpec{Label: "Cancel", Kind: m3.TextOnly, Key: "host-pair-cancel"}).Clicked() {
-				a.hostPair = nil
-			}
-		})
-	})
-}
-
-func (a *app) handleDesktopPairVerify(req lansync.PairVerifyRequest) lansync.PairVerifyResponse {
-	hp := a.hostPair
-	if hp == nil || time.Now().After(hp.expiresAt) {
-		return lansync.PairVerifyResponse{OK: false, Error: "Code expired. Check Desktop for the new code."}
-	}
-	if strings.TrimSpace(req.Code) != hp.code {
-		return lansync.PairVerifyResponse{OK: false, Error: "Incorrect 6-digit code."}
-	}
-	token := randomPairToken()
-	boundID := req.DeviceID
-	if boundID == "" {
-		boundID = hp.peer.ID
-	}
-	boundName := req.DeviceName
-	if boundName == "" {
-		boundName = hp.peer.Name
-	}
-	a.settings.PairedPeerID = boundID
-	a.settings.PairedPeerName = boundName
-	a.settings.PairToken = token
-	a.saveSettings()
-	targetPeer := hp.peer
-	a.hostPair = nil
-	a.lanStatus = "Paired with " + boundName
-	a.appendSyncLog("Paired with " + boundName)
-	a.forceSyncWithPeer(targetPeer)
-	a.refresh()
-	return lansync.PairVerifyResponse{OK: true, PairToken: token}
-}
-
-type pairDialogState struct {
-	open      bool
-	peer      lansync.Peer
-	code      string
-	expiresAt time.Time
-	busy      bool
-	err       string
 }
 
 func (a *app) pairCodeDialog(c *ui.Context) {
@@ -145,19 +37,16 @@ func (a *app) pairCodeDialog(c *ui.Context) {
 	if d == nil {
 		return
 	}
-	if !d.open {
+	if !d.open || a.lan == nil {
 		a.pairDialog = nil
 		return
 	}
 	sc := m3.Of(c).Scheme
-	m3.Dialog(c, &d.open, 420, func() {
-		m3.EmphasizedText(c, m3.HeadlineSmall, "Pair with "+d.peer.Name)
-		m3.Text(c, m3.BodyMedium, "Enter the 6-digit Echo Connect code shown on your phone to bind devices and sync your Google account & playlists.").TextColor(sc.OnSurfaceVariant)
-		rem := int(time.Until(d.expiresAt).Seconds())
-		if rem > 0 {
-			m3.Text(c, m3.LabelMedium, fmt.Sprintf("Code expires in %ds", rem)).TextColor(sc.Primary)
-		} else {
-			m3.Text(c, m3.LabelMedium, "Waiting for refreshed code from phone...").TextColor(sc.Error)
+	m3.Dialog(c, &d.open, 460, func() {
+		m3.EmphasizedText(c, m3.HeadlineSmall, "Pair Echo Connect devices")
+		m3.Text(c, m3.BodyMedium, "Open Echo Connect settings on both devices. Copy each device's pairing card directly from its app and paste it on the other device.").TextColor(sc.OnSurfaceVariant)
+		if m3.Button(c, m3.ButtonSpec{Label: "Copy this device's card", Kind: m3.Tonal, Key: "pair-copy"}).Clicked() {
+			c.WriteClipboard(a.lan.PairingCode())
 		}
 		box := ui.Column(c.Key("pair-code-box")).Padding(12, 16).Radius(m3.Large).Background(sc.SurfaceContainerHighest)
 		if box.FocusWithin() {
@@ -165,21 +54,17 @@ func (a *app) pairCodeDialog(c *ui.Context) {
 		}
 		box.Children(func() {
 			ui.TextInputBase(c.Key("pair-code-field"), &d.code).
-				Placeholder("6-digit code").Label("Pairing Code").TextColor(sc.OnSurface).FontSize(18).AutoFocus().
-				OnSubmit(a.submitPairCode)
+				Placeholder("Paste the other device's card").Label("Other device's pairing card").
+				TextColor(sc.OnSurface).FontSize(16).AutoFocus().OnSubmit(a.submitPairCode)
 		})
 		if d.err != "" {
 			m3.Text(c, m3.BodyMedium, d.err).TextColor(sc.Error).MaxLines(3)
 		}
 		ui.Row(c).Gap(8).Justify(ui.End).AlignItems(ui.Center).Children(func() {
-			if d.busy {
-				m3.LoadingIndicator(c, 36, false)
-			}
 			if m3.Button(c, m3.ButtonSpec{Label: "Cancel", Kind: m3.TextOnly, Key: "pair-cancel"}).Clicked() {
 				a.pairDialog = nil
 			}
-			codeTrim := strings.TrimSpace(d.code)
-			if m3.Button(c, m3.ButtonSpec{Label: "Pair", Disabled: d.busy || len(codeTrim) != 6, Key: "pair-submit"}).Clicked() {
+			if m3.Button(c, m3.ButtonSpec{Label: "Pair", Disabled: strings.TrimSpace(d.code) == "", Key: "pair-submit"}).Clicked() {
 				a.submitPairCode()
 			}
 		})
@@ -188,71 +73,48 @@ func (a *app) pairCodeDialog(c *ui.Context) {
 
 func (a *app) submitPairCode() {
 	d := a.pairDialog
-	if d == nil || d.busy || a.lan == nil {
+	if d == nil || a.lan == nil {
 		return
 	}
-	code := strings.TrimSpace(d.code)
-	if len(code) != 6 {
-		d.err = "Enter the 6-digit code"
+	id, fingerprint, err := lansync.ParsePairingCode(d.code)
+	if err != nil {
+		d.err = "Paste the complete pairing card from the other device."
+		a.refresh()
 		return
 	}
-	d.busy, d.err = true, ""
-	mgr := a.lan
-	peer := d.peer
-	req := lansync.PairVerifyRequest{
-		DeviceID:   mgr.DeviceID(),
-		DeviceName: mgr.DeviceName(),
-		Code:       code,
+	if id == a.lan.DeviceID() {
+		d.err = "Use the other device's card."
+		a.refresh()
+		return
 	}
-	a.run(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		resp, err := mgr.SendPairVerify(ctx, peer, req)
-		a.update(func() {
-			if a.pairDialog != d {
-				return
-			}
-			d.busy = false
-			if err != nil {
-				d.err = err.Error()
-				a.refresh()
-				return
-			}
-			if !resp.OK {
-				d.err = resp.Error
-				if d.err == "" {
-					d.err = "Invalid or expired code"
-				}
-				a.refresh()
-				return
-			}
-			a.settings.PairedPeerID = peer.ID
-			a.settings.PairedPeerName = peer.Name
-			a.settings.PairToken = resp.PairToken
-			a.saveSettings()
-			a.pairDialog = nil
-			a.lanStatus = "Paired with " + peer.Name
-			a.appendSyncLog("Paired with " + peer.Name)
-			a.forceSyncWithPeer(peer)
-			a.refresh()
-		})
-	})
+	if err := a.lan.SetPairedPeer(id, fingerprint); err != nil {
+		d.err = "Could not save this pairing card."
+		a.refresh()
+		return
+	}
+	a.settings.PairedPeerID = id
+	a.settings.PairedPeerPin = fingerprint
+	a.settings.PairedPeerName = ""
+	a.lanActivePeerID = ""
+	a.lanRemoteStates = nil
+	a.saveSettings()
+	a.pairDialog = nil
+	a.lanStatus = "Card saved. Add this device's card on the other device to connect."
+	a.refresh()
 }
 
-func (a *app) unpairPeer(peer lansync.Peer) {
+func (a *app) unpairLAN() {
+	if a.lan != nil {
+		_ = a.lan.SetPairedPeer("", "")
+		a.lanPeers = a.lan.Peers()
+	}
 	a.settings.PairedPeerID = ""
 	a.settings.PairedPeerName = ""
-	a.settings.PairToken = ""
+	a.settings.PairedPeerPin = ""
+	a.lanActivePeerID = ""
+	a.lanRemoteStates = nil
 	a.saveSettings()
-	a.appendSyncLog("Unpaired from " + peer.Name)
-	if a.lan != nil {
-		mgr := a.lan
-		a.run(func() {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			defer cancel()
-			_ = mgr.SendUnpair(ctx, peer, mgr.DeviceID())
-		})
-	}
+	a.lanStatus = "Device unpaired"
 	a.refresh()
 }
 
@@ -266,21 +128,24 @@ func (a *app) appendSyncLog(msg string) {
 }
 
 func (a *app) forceSyncWithPeer(peer lansync.Peer) {
-	if a.lan == nil || a.lanSyncBusy {
+	if !a.isPairedLANPeer(peer.ID) || a.lanSyncBusy {
 		return
 	}
 	a.lanSyncBusy = true
 	bundle := a.buildLocalSyncBundle()
-	mgr := a.lan
+	mgr, fingerprint := a.lan, a.settings.PairedPeerPin
 	a.run(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		reply, err := mgr.SendSync(ctx, peer, bundle)
-		a.callMain(func() {
+		a.update(func() {
 			a.lanSyncBusy = false
-			if err != nil {
-				a.lanStatus = "Sync failed: " + err.Error()
-				a.appendSyncLog("Sync failed: " + err.Error())
+			if !a.sameLANPair(mgr, peer.ID, fingerprint) {
+				return
+			}
+			if err != nil || reply.SenderID != peer.ID {
+				a.lanStatus = "Could not sync with the paired device."
+				a.appendSyncLog(a.lanStatus)
 			} else {
 				a.applyIncomingSyncBundle(reply)
 			}
@@ -290,15 +155,6 @@ func (a *app) forceSyncWithPeer(peer lansync.Peer) {
 }
 
 func (a *app) buildLocalSyncBundle() lansync.SyncBundle {
-	var acct *lansync.AccountSyncDTO
-	if s := a.account.session; s != nil && s.cookie != "" {
-		acct = &lansync.AccountSyncDTO{
-			Cookie:        s.cookie,
-			Name:          s.details.Name,
-			Email:         s.details.Email,
-			ChannelHandle: s.channel,
-		}
-	}
 	var local []lansync.PlaylistSyncDTO
 	for _, pl := range a.syncedPlaylists {
 		if !pl.IsSpotify {
@@ -309,7 +165,6 @@ func (a *app) buildLocalSyncBundle() lansync.SyncBundle {
 		SenderID:       a.settings.DeviceID,
 		SenderName:     a.settings.DeviceName,
 		SentAtMs:       time.Now().UnixMilli(),
-		GoogleAccount:  acct,
 		LocalPlaylists: local,
 		Episodes:       a.localEpisodesDTO(),
 	}
@@ -319,46 +174,6 @@ func (a *app) applyIncomingSyncBundle(bundle lansync.SyncBundle) {
 	a.lanLastSyncAt = time.Now()
 	var parts []string
 
-	// 1. Google Account auto-login if Desktop is not signed in (or signed in to a different email)
-	if bundle.GoogleAccount != nil && bundle.GoogleAccount.Cookie != "" {
-		in := bundle.GoogleAccount
-		curEmail := ""
-		if a.account.session != nil {
-			curEmail = a.account.session.details.Email
-		}
-		if a.account.session == nil || (in.Email != "" && !strings.EqualFold(curEmail, in.Email)) {
-			cookie := in.Cookie
-			nameHint := in.Name
-			a.run(func() {
-				ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				opened, err := a.account.openSession(ctx, cookie, sessionSource{email: in.Email})
-				if err == nil && opened != nil {
-					if a.account.creds.store != nil {
-						_ = a.account.creds.store.Save(ctx, cookie)
-					}
-					a.callMain(func() {
-						a.useSession(opened, sessionSource{})
-						label := opened.details.Name
-						if label == "" {
-							label = nameHint
-						}
-						a.appendSyncLog("Google account signed in (" + label + ")")
-						a.refresh()
-					})
-				} else if err != nil {
-					a.callMain(func() {
-						a.appendSyncLog("Account sync failed: " + err.Error())
-					})
-				}
-			})
-			parts = append(parts, "Account")
-		} else {
-			parts = append(parts, "Account (up to date)")
-		}
-	}
-
-	// 2. Local playlists + Spotify playlists (no overlap / deduplicated)
 	localCount := a.mergeSyncedPlaylists(bundle.LocalPlaylists, false)
 	spotifyCount := a.mergeSyncedPlaylists(bundle.SpotifyPlaylists, true)
 	if localCount > 0 {
@@ -368,7 +183,6 @@ func (a *app) applyIncomingSyncBundle(bundle lansync.SyncBundle) {
 		parts = append(parts, fmt.Sprintf("%d Spotify playlists", spotifyCount))
 	}
 
-	// 3. Podcast episodes
 	if len(bundle.Episodes) > 0 {
 		a.mergeEpisodesFromLAN(bundle.Episodes)
 		parts = append(parts, fmt.Sprintf("%d episodes", len(bundle.Episodes)))
@@ -512,14 +326,8 @@ func (a *app) syncedLibrarySections() []youtube.MusicSection {
 }
 
 func (a *app) syncWithPairedPeer() {
-	if a.lan == nil || a.settings.PairedPeerID == "" {
-		return
-	}
-	for _, p := range a.lanPeers {
-		if p.ID == a.settings.PairedPeerID {
-			a.forceSyncWithPeer(p)
-			return
-		}
+	if peer, ok := a.pairedLANPeer(); ok {
+		a.forceSyncWithPeer(peer)
 	}
 }
 

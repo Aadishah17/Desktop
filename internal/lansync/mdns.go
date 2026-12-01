@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"net"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -13,17 +15,17 @@ import (
 )
 
 const (
-	mdnsAddr        = "224.0.0.251:5353"
-	ServiceType     = "_echomusic._tcp.local."
-	dnsClassIN      = 1
-	dnsTypeA        = 1
-	dnsTypePTR      = 12
-	dnsTypeTXT      = 16
-	dnsTypeSRV      = 33
-	defaultTTL      = 120
-	peerExpiry      = 45 * time.Second
-	announceEvery   = 15 * time.Second
-	queryEvery      = 5 * time.Second
+	mdnsAddr      = "224.0.0.251:5353"
+	ServiceType   = "_echoconnect._tcp.local."
+	dnsClassIN    = 1
+	dnsTypeA      = 1
+	dnsTypePTR    = 12
+	dnsTypeTXT    = 16
+	dnsTypeSRV    = 33
+	defaultTTL    = 120
+	peerExpiry    = 45 * time.Second
+	announceEvery = 15 * time.Second
+	queryEvery    = 5 * time.Second
 )
 
 type Peer struct {
@@ -36,7 +38,7 @@ type Peer struct {
 }
 
 func (p Peer) BaseURL() string {
-	return fmt.Sprintf("http://%s:%d", p.Host, p.Port)
+	return (&url.URL{Scheme: "https", Host: net.JoinHostPort(p.Host, strconv.Itoa(p.Port))}).String()
 }
 
 type mdnsService struct {
@@ -252,7 +254,7 @@ func (m *mdnsService) sendAnnounce(conn *net.UDPConn, dst *net.UDPAddr) {
 			"name":     m.selfName,
 			"platform": m.selfPlatform,
 			"ip":       ip.String(),
-			"version":  "1",
+			"version":  "2",
 		},
 	)
 	_, _ = conn.WriteToUDP(pkt, dst)
@@ -335,7 +337,7 @@ func (m *mdnsService) handlePacket(conn *net.UDPConn, src *net.UDPAddr, data []b
 
 	selfIP := primaryLocalIPv4()
 	for _, pp := range m.byInst {
-		if pp.port <= 0 {
+		if pp.port <= 0 || pp.txt["version"] != "2" {
 			continue
 		}
 		host := pp.txt["ip"]
@@ -351,10 +353,7 @@ func (m *mdnsService) handlePacket(conn *net.UDPConn, src *net.UDPAddr, data []b
 			continue
 		}
 		id := pp.txt["id"]
-		if id == "" {
-			id = pp.instance
-		}
-		if id == m.selfID {
+		if !validDeviceID(id) || id == m.selfID {
 			continue
 		}
 		name := pp.txt["name"]

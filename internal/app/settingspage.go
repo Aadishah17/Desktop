@@ -13,9 +13,9 @@ import (
 
 	"github.com/EchoMusicApp/Echo-Music/internal/audio"
 	"github.com/EchoMusicApp/Echo-Music/internal/keymap"
-	"github.com/EchoMusicApp/Echo-Music/internal/settings"
 	"github.com/EchoMusicApp/Echo-Music/internal/m3"
 	"github.com/EchoMusicApp/Echo-Music/internal/player"
+	"github.com/EchoMusicApp/Echo-Music/internal/settings"
 )
 
 var swatches = []struct{ name, hex string }{
@@ -218,7 +218,7 @@ var settingsCategories = []settingsCategory{
 	},
 	{
 		title:    "Echo Connect",
-		subtitle: "Pair with your phone over Wi-Fi for playback handoff, account login, and playlist sync.",
+		subtitle: "Connect to a paired device for encrypted playback handoff and playlist sync.",
 		icon:     m3.IconEchoConnect,
 		render: func(a *app, c *ui.Context) {
 			a.echoConnectCard(c)

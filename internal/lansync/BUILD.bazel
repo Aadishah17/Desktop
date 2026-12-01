@@ -3,13 +3,17 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 go_library(
     name = "lansync",
     srcs = [
+        "identity.go",
         "mdns.go",
         "multicast_bsd.go",
         "multicast_other.go",
+        "multicast_windows.go",
         "server.go",
+        "transport.go",
     ],
     importpath = "github.com/EchoMusicApp/Echo-Music/internal/lansync",
     visibility = ["//:__subpackages__"],
+    deps = ["//internal/proc"],
 )
 
 go_test(

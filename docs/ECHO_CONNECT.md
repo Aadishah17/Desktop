@@ -6,26 +6,19 @@
 
 ## Requirements
 
-- **Echo Music Desktop** and **Echo Music (Android)** on the **same Wi-Fi network** (or connected over USB with ADB port forwarding `45870`/`45871` on client-isolated networks).
-- Local mDNS / Zeroconf discovery (`_echomusic._tcp.`).
+- **Echo Music Desktop** and **Echo Music (Android)** updated to versions with secure pairing. Pair again after updating from a release that used 6-digit codes.
+- Connect both devices to the same Wi-Fi network with multicast discovery enabled (`_echoconnect._tcp.`), or use USB with ADB forwarding as described below.
 
 ---
 
-## 1. Pairing Your Devices (6-Digit Code)
+## 1. Pairing Your Devices
 
-Devices must be **paired** before playback handoff, remote control, or account/playlist sync is enabled. You can initiate pairing from **either** device:
+1. Open **Settings → Echo Connect** on each device.
+2. Copy the pairing card shown on Desktop, transfer it using a channel you trust, and paste it into the peer card field on Android. Select **Pair**.
+3. Repeat in the opposite direction with the card shown on Android. Confirm each full card came from the device you intend to connect.
+4. Once both cards are saved, try **Force Sync** or choose the other device in the audio output picker.
 
-### From Desktop
-1. Open **Settings → Echo Connect** (located directly below **Account**) or click an unpaired phone in the playerbar / Now Playing device menu.
-2. Click **Pair** next to your Android device.
-3. Desktop displays a **6-digit code** (auto-refreshing every **60 seconds**).
-4. Enter that code in the popup that appears on your Android phone and tap **Pair**.
-
-### From Android
-1. Open **Settings → Echo Connect** on your phone and tap your Desktop under **Available Devices**.
-2. Enter the **6-digit code** shown on your phone into the popup that appears on **Echo Music Desktop** and click **Pair**.
-
-Once bound, both devices save the pairing persistently and immediately perform an initial sync. Use **Unpair** in **Settings → Echo Connect** on either side to disconnect permanently.
+Select **Unpair** on either device to revoke access from that device. Clear the pairing on both devices to remove both saved cards.
 
 ---
 
@@ -33,12 +26,13 @@ Once bound, both devices save the pairing persistently and immediately perform a
 
 Echo Connect syncs automatically every **5 minutes** in the background and supports on-demand **Force Sync** from **Settings → Echo Connect** on either device:
 
-- **Google / YouTube Music Account**: Automatically signs Desktop into your Android Google / YouTube Music session cookie (without overwriting if already signed into the same email).
 - **Local Playlists**: Bidirectional merge between Android's Room DB and Desktop's `Library → Synced Local Playlists` (`echo_connect_playlists.json`), deduplicated by `syncId`, title, and `videoId`.
 - **Spotify Playlists**: Syncs your connected Spotify playlists from Android to Desktop under **Library → Spotify Playlists**. Clicking any synced Spotify track automatically resolves and plays it via YouTube Music.
 - **Podcast Episode Progress**: Merges episode playback positions (`PositionMs`) and completion flags across both devices.
 
 Both **Settings → Echo Connect** views display **Sync Activity / Sync Details** with exact timestamps and a log of what synced.
+
+Sign in to YouTube Music separately on each device.
 
 ---
 
@@ -54,11 +48,6 @@ Both **Settings → Echo Connect** views display **Sync Activity / Sync Details*
 
 ## 4. Architecture & Endpoints (Developer Reference)
 
-- **Discovery**: mDNS `_echomusic._tcp.` (`internal/lansync/mdns.go` on Desktop, `NsdManager` in `LanSyncManager.kt` on Android).
-- **Local HTTP/1.1 JSON API** (`internal/lansync/server.go`):
-  - `GET /v1/state` — current playback state, queue, position, and episodes.
-  - `POST /v1/control` — remote `play`, `pause`, `toggle`, `next`, `previous`, `seek`, `volume`, `shuffle`, `repeat`, `play_index`.
-  - `POST /v1/handoff` — transfer queue, index, exact `positionMs`, and episodes.
-  - `POST /v1/pair/start`, `POST /v1/pair/verify`, `POST /v1/pair/unpair` — 6-digit pairing handshake.
-  - `POST /v1/sync` — bidirectional exchange of Google account session, local playlists, Spotify playlists, and podcast episodes.
-- **Client-Isolated Wi-Fi Fallback**: Primary requests use a fast `900ms` connect timeout and fall back to `127.0.0.1` with a fresh context when using ADB forwarding (`adb forward tcp:45870 tcp:45870 && adb reverse tcp:45871 tcp:45871`).
+- **Discovery** uses mDNS `_echoconnect._tcp.`. Discovery shows addresses and names. Trust comes from the pairing card you saved.
+- **Playback and sync** use HTTPS with mutual TLS. Each side verifies the other device's pinned certificate and requires it for every application request.
+- **USB** uses the same HTTPS protocol and certificate checks over ADB forwarding. Automatic USB discovery uses ports `45870` and `45871`. Free them before starting Echo Connect if another process is using them. To set up the default tunnels manually, run `adb forward tcp:45870 tcp:45870` and `adb reverse tcp:45871 tcp:45871` on Desktop.

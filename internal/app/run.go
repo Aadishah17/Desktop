@@ -22,11 +22,11 @@ import (
 	"github.com/EchoMusicApp/Echo-Music/internal/diskcache"
 	"github.com/EchoMusicApp/Echo-Music/internal/mcpcontrol"
 	"github.com/EchoMusicApp/Echo-Music/internal/memprof"
+	"github.com/EchoMusicApp/Echo-Music/internal/player"
 	"github.com/EchoMusicApp/Echo-Music/internal/proc"
 	"github.com/EchoMusicApp/Echo-Music/internal/report"
 	"github.com/EchoMusicApp/Echo-Music/internal/secretfile"
 	"github.com/EchoMusicApp/Echo-Music/internal/settings"
-	"github.com/EchoMusicApp/Echo-Music/internal/player"
 	"github.com/EchoMusicApp/Echo-Music/internal/systemmedia"
 )
 
@@ -118,9 +118,9 @@ func Run() {
 		a.watchSettings()
 		a.syncMCP()
 		a.syncLANSync()
-		a.every(30*time.Second, a.syncEpisodesWithPeers)
-		a.every(5*time.Minute, a.syncWithPairedPeer)
-		a.every(1*time.Second, a.refreshLANRemoteStates)
+		a.every(30*time.Second, func() { a.update(a.syncEpisodesWithPeers) })
+		a.every(5*time.Minute, func() { a.update(a.syncWithPairedPeer) })
+		a.every(1*time.Second, func() { a.update(a.refreshLANRemoteStates) })
 		a.watchSession()
 		a.every(flushInterval, func() { a.update(a.flushScrobbles) })
 		a.desktop.win.OnClosed(a.stopTicking)

@@ -67,7 +67,6 @@ func (a *app) view(c *ui.Context) {
 	}
 	a.signInDialog(c)
 	a.pairCodeDialog(c)
-	a.hostPairDialog(c)
 	a.newPlaylistDialog(c)
 	a.deletePlaylistDialog(c)
 	a.addToPlaylistDialog(c)

@@ -15,8 +15,8 @@ import (
 
 	"github.com/fsnotify/fsnotify"
 
-	"github.com/EchoMusicApp/Echo-Music/internal/settings"
 	"github.com/EchoMusicApp/Echo-Music/internal/m3"
+	"github.com/EchoMusicApp/Echo-Music/internal/settings"
 )
 
 const settingsDebounce = 100 * time.Millisecond
@@ -171,7 +171,7 @@ func (a *app) applyReloadedSettings(previous settings.Settings) {
 	if s.MCPControl != previous.MCPControl {
 		a.syncMCP()
 	}
-	if (s.LANSync == nil) != (previous.LANSync == nil) || (s.LANSync != nil && previous.LANSync != nil && *s.LANSync != *previous.LANSync) || s.DeviceName != previous.DeviceName {
+	if (s.LANSync == nil) != (previous.LANSync == nil) || (s.LANSync != nil && previous.LANSync != nil && *s.LANSync != *previous.LANSync) || s.DeviceName != previous.DeviceName || s.DeviceID != previous.DeviceID || s.PairedPeerID != previous.PairedPeerID || s.PairedPeerPin != previous.PairedPeerPin {
 		a.closeLANSync()
 		a.syncLANSync()
 	}

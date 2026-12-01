@@ -376,7 +376,7 @@ func (a *app) renderDeviceMenu(c *ui.Context, anchor ui.Element, open *bool, key
 	sc := m3.Of(c).Scheme
 	devices, _ := getAudioOutputDevices()
 	m3.Menu(c, anchor, open, 276, func() {
-		ui.Column(c.Key(key + "-list")).Padding(4, 0).Gap(2).Children(func() {
+		ui.Column(c.Key(key+"-list")).Padding(4, 0).Gap(2).Children(func() {
 			ui.Row(c).Padding(6, 14, 4, 14).Children(func() {
 				m3.Text(c, m3.LabelSmall, "THIS MAC").TextColor(sc.OnSurfaceVariant).FontFeatures("case")
 			})
@@ -446,7 +446,8 @@ func (a *app) renderDeviceMenu(c *ui.Context, anchor ui.Element, open *bool, key
 				for _, peer := range a.lanPeers {
 					p := peer
 					isLive := a.lanActivePeerID == p.ID
-					isPaired := a.settings.PairedPeerID == p.ID
+					isPaired := a.isPairedLANPeer(p.ID)
+					_, connected := a.lanRemoteStates[p.ID]
 					row := ui.ButtonBase(c.Key(key + "-lan-" + p.ID))
 					row.Height(40).PaddingX(12).Gap(10).AlignItems(ui.Center).Radius(m3.Medium).Cursor(ui.CursorPointer).
 						Label(p.Name).Role(ui.RoleMenuItem).
@@ -461,15 +462,15 @@ func (a *app) renderDeviceMenu(c *ui.Context, anchor ui.Element, open *bool, key
 						}
 						ui.Icon(c, peerIcon).FontSize(16).TextColor(iconColor).Shrink(0)
 						m3.LabelMedium.Style(ui.Text(c, p.Name), false).Grow(1).SingleLine().TextColor(textColor)
-						if !isPaired {
-							m3.Text(c, m3.LabelSmall, "Pair in Settings").TextColor(sc.OnSurfaceVariant)
+						if !isPaired || !connected {
+							m3.Text(c, m3.LabelSmall, "Pair device").TextColor(sc.OnSurfaceVariant)
 						} else if isLive {
 							ui.Icon(c, m3.IconCheck).FontSize(16).TextColor(sc.Primary).Shrink(0)
 						}
 					})
 					if row.Clicked() {
-						if !isPaired {
-							a.startDesktopPairing(p)
+						if !isPaired || !connected {
+							a.showLANPairing()
 						} else if !isLive {
 							if a.current.VideoID != "" {
 								a.sendHandoffToPeer(p)

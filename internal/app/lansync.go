@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"github.com/EchoMusicApp/Echo-Music/internal/lansync"
@@ -27,7 +27,28 @@ func (a *app) syncLANSync() {
 	if a.lan != nil {
 		return
 	}
-	mgr := lansync.NewManager(a.settings.DeviceID, a.settings.DeviceName, "desktop", &appLANHandler{a: a})
+	identityDir, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		a.lanError = "Device identity storage unavailable."
+		log.Printf("lansync: finding identity directory: %v", err)
+		return
+	}
+	handler := &appLANHandler{a: a}
+	mgr, err := lansync.NewManager(a.settings.DeviceID, a.settings.DeviceName, "desktop", identityDir, handler)
+	if err != nil {
+		a.lanError = "Could not open the device identity."
+		log.Printf("lansync: opening identity: %v", err)
+		return
+	}
+	handler.manager = mgr
+	if a.settings.PairedPeerPin != "" {
+		if err := mgr.SetPairedPeer(a.settings.PairedPeerID, a.settings.PairedPeerPin); err != nil {
+			a.settings.PairedPeerPin = ""
+			a.lanStatus = "Pair this device again to connect."
+		}
+	} else if a.settings.PairedPeerID != "" {
+		a.lanStatus = "Pair this device again with a pairing card."
+	}
 	if a.settings.DeviceID == "" {
 		a.settings.DeviceID = mgr.DeviceID()
 		a.saveSettings()
@@ -46,41 +67,54 @@ func (a *app) syncLANSync() {
 
 func (a *app) closeLANSync() {
 	if a.lan != nil {
+		_ = a.lan.SetPairedPeer("", "")
 		a.lan.Stop()
 		a.lan = nil
 	}
 	a.lanPeers = nil
 	a.lanRemoteStates = nil
-}
-
-func (a *app) callMain(fn func()) {
-	done := make(chan struct{})
-	a.update(func() {
-		defer close(done)
-		fn()
-	})
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-	}
+	a.lanActivePeerID = ""
+	a.pairDialog = nil
 }
 
 type appLANHandler struct {
-	a *app
+	a       *app
+	manager *lansync.Manager
 }
 
-func (h *appLANHandler) GetState() lansync.PeerState {
-	var st lansync.PeerState
-	h.a.callMain(func() {
-		st = h.a.buildLANPeerState()
-	})
-	return st
-}
-
-func (h *appLANHandler) ApplyControl(cmd lansync.ControlCommand) lansync.PeerState {
-	var st lansync.PeerState
-	h.a.callMain(func() {
+// Marshal inbound work onto the app thread without retaining a stale request
+// when the manager stopped, pairing was revoked, or the UI timed out.
+func lanMain[T any](h *appLANHandler, authorized func() bool, fn func(*app) T) T {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	result := make(chan T, 1)
+	h.a.update(func() {
+		if ctx.Err() != nil {
+			return
+		}
 		a := h.a
+		if a.lan != h.manager || !a.isPairedLANPeer(a.settings.PairedPeerID) || authorized == nil || !authorized() {
+			var zero T
+			result <- zero
+			return
+		}
+		result <- fn(a)
+	})
+	select {
+	case value := <-result:
+		return value
+	case <-ctx.Done():
+		var zero T
+		return zero
+	}
+}
+
+func (h *appLANHandler) GetState(authorized func() bool) lansync.PeerState {
+	return lanMain(h, authorized, (*app).buildLANPeerState)
+}
+
+func (h *appLANHandler) ApplyControl(cmd lansync.ControlCommand, authorized func() bool) lansync.PeerState {
+	return lanMain(h, authorized, func(a *app) lansync.PeerState {
 		switch cmd.Action {
 		case "play":
 			a.resume()
@@ -132,136 +166,78 @@ func (h *appLANHandler) ApplyControl(cmd lansync.ControlCommand) lansync.PeerSta
 			}
 		}
 		a.refresh()
-		st = a.buildLANPeerState()
+		return a.buildLANPeerState()
 	})
-	return st
 }
 
-func (h *appLANHandler) ApplyHandoff(payload lansync.HandoffPayload) lansync.PeerState {
-	var st lansync.PeerState
-	h.a.callMain(func() {
-		a := h.a
-		a.lanActivePeerID = ""
-		a.lanSuppressUntil = time.Now().Add(2500 * time.Millisecond)
-		if len(payload.Episodes) > 0 {
-			a.mergeEpisodesFromLAN(payload.Episodes)
-		}
-		if len(payload.Items) > 0 {
-			items := make([]youtube.MusicItem, 0, len(payload.Items))
-			for _, dto := range payload.Items {
-				if dto.VideoID != "" {
-					items = append(items, trackDTOToMusicItem(dto))
-				}
-			}
-			if len(items) > 0 {
-				idx := payload.Index
-				if idx < 0 || idx >= len(items) {
-					idx = 0
-				}
-				target := items[idx]
-				pos := time.Duration(payload.PositionMs) * time.Millisecond
-				a.queue.replace(target, items, idx, payload.Source)
-				a.current = target
-				a.total = parseDuration(target.Duration)
-				a.scrub = pos.Seconds()
-				a.resumeID = target.VideoID
-				a.resetUpNext(youtube.UpNextOptions{VideoID: target.VideoID})
-				if payload.PlayImmediately {
-					a.startTrackNow(target, pos, true)
-				} else {
-					a.pauseLocal()
-				}
-				a.savePlayback(0)
-			}
-		}
+func (h *appLANHandler) ApplyHandoff(payload lansync.HandoffPayload, authorized func() bool) lansync.PeerState {
+	return lanMain(h, authorized, func(a *app) lansync.PeerState {
+		a.applyLANHandoff(payload)
 		a.refresh()
-		st = a.buildLANPeerState()
+		return a.buildLANPeerState()
 	})
-	return st
 }
 
-func (h *appLANHandler) MergeEpisodes(episodes []lansync.EpisodeDTO) []lansync.EpisodeDTO {
-	var merged []lansync.EpisodeDTO
-	h.a.callMain(func() {
-		merged = h.a.mergeEpisodesFromLAN(episodes)
+func (a *app) applyLANHandoff(payload lansync.HandoffPayload) {
+	a.lanActivePeerID = ""
+	a.lanSuppressUntil = time.Now().Add(2500 * time.Millisecond)
+	if len(payload.Episodes) > 0 {
+		a.mergeEpisodesFromLAN(payload.Episodes)
+	}
+	if len(payload.Items) > 0 {
+		items := make([]youtube.MusicItem, 0, len(payload.Items))
+		for _, dto := range payload.Items {
+			if dto.VideoID != "" {
+				items = append(items, trackDTOToMusicItem(dto))
+			}
+		}
+		if len(items) > 0 {
+			idx := payload.Index
+			if idx < 0 || idx >= len(items) {
+				idx = 0
+			}
+			target := items[idx]
+			pos := time.Duration(payload.PositionMs) * time.Millisecond
+			a.queue.replace(target, items, idx, payload.Source)
+			a.current = target
+			a.total = parseDuration(target.Duration)
+			a.scrub = pos.Seconds()
+			a.resumeID = target.VideoID
+			a.resetUpNext(youtube.UpNextOptions{VideoID: target.VideoID})
+			if payload.PlayImmediately {
+				a.startTrackNow(target, pos, true)
+			} else {
+				a.pauseLocal()
+			}
+			a.savePlayback(0)
+		}
+	}
+}
+
+func (h *appLANHandler) MergeEpisodes(episodes []lansync.EpisodeDTO, authorized func() bool) []lansync.EpisodeDTO {
+	return lanMain(h, authorized, func(a *app) []lansync.EpisodeDTO {
+		return a.mergeEpisodesFromLAN(episodes)
 	})
-	return merged
 }
 
 func (h *appLANHandler) OnPeersChanged(peers []lansync.Peer) {
 	h.a.update(func() {
+		if h.a.lan != h.manager {
+			return
+		}
 		h.a.lanPeers = peers
 		h.a.refresh()
 	})
 }
 
-func (h *appLANHandler) OnPairStart(req lansync.PairStartPayload) {
-	h.a.update(func() {
-		peer := lansync.Peer{
-			ID:       req.DeviceID,
-			Name:     req.DeviceName,
-			Platform: req.Platform,
-			Host:     req.Host,
-			Port:     req.Port,
+func (h *appLANHandler) ApplySyncBundle(bundle lansync.SyncBundle, authorized func() bool) lansync.SyncBundle {
+	return lanMain(h, authorized, func(a *app) lansync.SyncBundle {
+		if !a.isPairedLANPeer(bundle.SenderID) {
+			return lansync.SyncBundle{}
 		}
-		for _, p := range h.a.lanPeers {
-			if p.ID == req.DeviceID {
-				peer = p
-				break
-			}
-		}
-		exp := time.Now().Add(60 * time.Second)
-		if req.ExpiresAtMs > 0 {
-			exp = time.UnixMilli(req.ExpiresAtMs)
-		}
-		h.a.pairDialog = &pairDialogState{
-			open:      true,
-			peer:      peer,
-			expiresAt: exp,
-		}
-		if h.a.desktop != nil {
-			h.a.desktop.bringToFront()
-		}
-		h.a.refresh()
+		a.applyIncomingSyncBundle(bundle)
+		return a.buildLocalSyncBundle()
 	})
-}
-
-func (h *appLANHandler) OnPairVerify(req lansync.PairVerifyRequest) lansync.PairVerifyResponse {
-	var resp lansync.PairVerifyResponse
-	h.a.callMain(func() {
-		resp = h.a.handleDesktopPairVerify(req)
-	})
-	return resp
-}
-
-func (h *appLANHandler) OnUnpair(deviceID string) {
-	h.a.update(func() {
-		if h.a.settings.PairedPeerID == "" || h.a.settings.PairedPeerID == deviceID {
-			h.a.settings.PairedPeerID = ""
-			h.a.settings.PairedPeerName = ""
-			h.a.settings.PairToken = ""
-			h.a.saveSettings()
-			h.a.appendSyncLog("Unpaired by remote device")
-			h.a.refresh()
-		}
-	})
-}
-
-func (h *appLANHandler) BuildSyncBundle() lansync.SyncBundle {
-	var b lansync.SyncBundle
-	h.a.callMain(func() {
-		b = h.a.buildLocalSyncBundle()
-	})
-	return b
-}
-
-func (h *appLANHandler) ApplySyncBundle(bundle lansync.SyncBundle) lansync.SyncBundle {
-	var reply lansync.SyncBundle
-	h.a.callMain(func() {
-		h.a.applyIncomingSyncBundle(bundle)
-		reply = h.a.buildLocalSyncBundle()
-	})
-	return reply
 }
 
 func (a *app) buildLANPeerState() lansync.PeerState {
@@ -375,11 +351,19 @@ func (a *app) mergeEpisodesFromLAN(remote []lansync.EpisodeDTO) []lansync.Episod
 }
 
 func (a *app) activeLANPeer() (lansync.Peer, bool) {
-	if a.lan == nil || a.lanActivePeerID == "" {
+	if !a.isPairedLANPeer(a.lanActivePeerID) {
 		return lansync.Peer{}, false
 	}
+	return a.pairedLANPeer()
+}
+
+func (a *app) isPairedLANPeer(id string) bool {
+	return a.lan != nil && id != "" && id == a.settings.PairedPeerID && a.settings.PairedPeerPin != ""
+}
+
+func (a *app) pairedLANPeer() (lansync.Peer, bool) {
 	for _, p := range a.lanPeers {
-		if p.ID == a.lanActivePeerID {
+		if a.isPairedLANPeer(p.ID) {
 			return p, true
 		}
 	}
@@ -397,7 +381,7 @@ func (a *app) effectivePlaying() bool {
 }
 
 func (a *app) attachLANControllerByID(peerID string) {
-	if peerID == "" {
+	if !a.isPairedLANPeer(peerID) {
 		return
 	}
 	for _, p := range a.lanPeers {
@@ -410,10 +394,13 @@ func (a *app) attachLANControllerByID(peerID string) {
 }
 
 func (a *app) attachLANController(peer lansync.Peer) {
+	if !a.isPairedLANPeer(peer.ID) {
+		return
+	}
 	a.lanActivePeerID = peer.ID
 	a.lanSuppressUntil = time.Now().Add(1500 * time.Millisecond)
 	a.pauseLocal()
-	a.lanStatus = "Controlling " + peer.Name
+	a.lanStatus = "Controlling the paired device"
 	if st, ok := a.lanRemoteStates[peer.ID]; ok {
 		a.syncUIFromRemotePeerState(st)
 	}
@@ -471,14 +458,6 @@ func (a *app) syncUIFromRemotePeerState(st lansync.PeerState) {
 }
 
 func (a *app) sendTracksHandoffToPeer(peer lansync.Peer, tracks []youtube.MusicItem, index int, positionMs int64, source string) {
-	if a.lan == nil || len(tracks) == 0 {
-		return
-	}
-	if index < 0 || index >= len(tracks) {
-		index = 0
-	}
-	a.lanActivePeerID = peer.ID
-	a.lanSuppressUntil = time.Now().Add(1800 * time.Millisecond)
 	dtos := make([]lansync.TrackDTO, 0, len(tracks))
 	for _, it := range tracks {
 		if it.VideoID != "" {
@@ -488,46 +467,23 @@ func (a *app) sendTracksHandoffToPeer(peer lansync.Peer, tracks []youtube.MusicI
 	if len(dtos) == 0 {
 		return
 	}
-	if index >= len(dtos) {
+	if index < 0 || index >= len(dtos) {
 		index = 0
 	}
-	payload := lansync.HandoffPayload{
+	a.sendLANHandoff(peer, lansync.HandoffPayload{
 		Items:           dtos,
 		Index:           index,
 		PositionMs:      positionMs,
 		Source:          source,
 		PlayImmediately: true,
 		Episodes:        a.localEpisodesDTO(),
-	}
-	a.pauseLocal()
-	mgr := a.lan
-	a.run(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		st, err := mgr.SendHandoff(ctx, peer, payload)
-		if err != nil {
-			log.Printf("lansync: handoff to %s failed: %v", peer.Name, err)
-			a.update(func() { a.lanStatus = "Handoff failed: " + err.Error(); a.refresh() })
-			return
-		}
-		a.update(func() {
-			if a.lanRemoteStates == nil {
-				a.lanRemoteStates = make(map[string]lansync.PeerState)
-			}
-			a.lanRemoteStates[peer.ID] = st
-			a.syncUIFromRemotePeerState(st)
-			a.lanStatus = "Live Sync active on " + peer.Name
-			a.refresh()
-		})
 	})
 }
 
 func (a *app) sendHandoffToPeer(peer lansync.Peer) {
-	if a.lan == nil || a.current.VideoID == "" {
+	if !a.isPairedLANPeer(peer.ID) || a.current.VideoID == "" {
 		return
 	}
-	a.lanActivePeerID = peer.ID
-	a.lanSuppressUntil = time.Now().Add(1800 * time.Millisecond)
 	st := a.buildLANPeerState()
 	payload := lansync.HandoffPayload{
 		Items:           st.Queue,
@@ -541,141 +497,167 @@ func (a *app) sendHandoffToPeer(peer lansync.Peer) {
 		payload.Items = []lansync.TrackDTO{*st.Current}
 		payload.Index = 0
 	}
-	a.pauseLocal()
-	mgr := a.lan
+	a.sendLANHandoff(peer, payload)
+}
+
+func (a *app) sendLANHandoff(peer lansync.Peer, payload lansync.HandoffPayload) {
+	if !a.isPairedLANPeer(peer.ID) || len(payload.Items) == 0 {
+		return
+	}
+	mgr, fingerprint := a.lan, a.settings.PairedPeerPin
 	a.run(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if st, err := mgr.SendHandoff(ctx, peer, payload); err != nil {
-			log.Printf("lansync: handoff to %s failed: %v", peer.Name, err)
-			a.update(func() { a.lanStatus = "Handoff failed: " + err.Error(); a.refresh() })
-			return
-		} else {
+		st, err := mgr.SendHandoff(ctx, peer, payload)
+		a.update(func() {
+			if !a.sameLANPair(mgr, peer.ID, fingerprint) {
+				return
+			}
+			if err != nil || st.DeviceID != peer.ID {
+				a.lanStatus = "Could not hand off playback to the paired device."
+			} else {
+				a.saveLANPeerState(st)
+				a.attachLANController(peer)
+				a.lanStatus = "Live sync active on " + st.DeviceName
+			}
+			a.refresh()
+		})
+	})
+}
+
+func (a *app) pullHandoffFromPeer(peer lansync.Peer) {
+	if !a.isPairedLANPeer(peer.ID) {
+		return
+	}
+	mgr, fingerprint, deviceID := a.lan, a.settings.PairedPeerPin, a.settings.DeviceID
+	a.run(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st, err := mgr.FetchState(ctx, peer)
+		if err != nil || st.DeviceID != peer.ID {
 			a.update(func() {
-				if a.lanRemoteStates == nil {
-					a.lanRemoteStates = make(map[string]lansync.PeerState)
+				if a.sameLANPair(mgr, peer.ID, fingerprint) {
+					a.lanStatus = "Could not reach the paired device."
+					a.refresh()
 				}
-				a.lanRemoteStates[peer.ID] = st
-				a.syncUIFromRemotePeerState(st)
-				a.lanStatus = "Live Sync active on " + peer.Name
-				a.refresh()
+			})
+			return
+		}
+		items, index := st.Queue, st.Index
+		if len(items) == 0 && st.Current != nil {
+			items, index = []lansync.TrackDTO{*st.Current}, 0
+		}
+		if len(items) == 0 {
+			a.update(func() {
+				if a.sameLANPair(mgr, peer.ID, fingerprint) {
+					a.lanStatus = "The paired device has nothing playing."
+					a.refresh()
+				}
+			})
+			return
+		}
+		_, err = mgr.SendControl(ctx, peer, lansync.ControlCommand{Action: "pause", ControllerPeerID: deviceID})
+		a.update(func() {
+			if !a.sameLANPair(mgr, peer.ID, fingerprint) {
+				return
+			}
+			if err != nil {
+				a.lanStatus = "Could not hand off playback from the paired device."
+			} else {
+				a.applyLANHandoff(lansync.HandoffPayload{
+					Items:           items,
+					Index:           index,
+					PositionMs:      st.PositionMs,
+					Source:          st.Source,
+					PlayImmediately: true,
+					Episodes:        st.Episodes,
+				})
+				a.lanStatus = "Continuing from " + st.DeviceName
+			}
+			a.refresh()
+		})
+	})
+}
+
+func (a *app) sameLANPair(mgr *lansync.Manager, id, fingerprint string) bool {
+	return a.lan == mgr && a.isPairedLANPeer(id) && a.settings.PairedPeerPin == fingerprint
+}
+
+func (a *app) saveLANPeerState(st lansync.PeerState) {
+	if a.lanRemoteStates == nil {
+		a.lanRemoteStates = make(map[string]lansync.PeerState)
+	}
+	a.lanRemoteStates[st.DeviceID] = st
+	a.syncUIFromRemotePeerState(st)
+}
+
+func (a *app) refreshLANRemoteStates() {
+	peer, ok := a.pairedLANPeer()
+	if !ok {
+		return
+	}
+	mgr, fingerprint := a.lan, a.settings.PairedPeerPin
+	a.run(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		st, err := mgr.FetchState(ctx, peer)
+		a.update(func() {
+			if !a.sameLANPair(mgr, peer.ID, fingerprint) {
+				return
+			}
+			if err == nil && st.DeviceID == peer.ID {
+				_, connected := a.lanRemoteStates[peer.ID]
+				a.saveLANPeerState(st)
+				if !connected {
+					a.lanStatus = "Connected to " + st.DeviceName
+					a.forceSyncWithPeer(peer)
+				}
+			} else {
+				delete(a.lanRemoteStates, peer.ID)
+			}
+			a.refresh()
+		})
+	})
+}
+
+func (a *app) syncEpisodesWithPeers() {
+	peer, ok := a.pairedLANPeer()
+	if !ok {
+		return
+	}
+	mgr, fingerprint := a.lan, a.settings.PairedPeerPin
+	local := a.localEpisodesDTO()
+	a.run(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		merged, err := mgr.SyncEpisodes(ctx, peer, local)
+		if err == nil && len(merged) > 0 {
+			a.update(func() {
+				if a.sameLANPair(mgr, peer.ID, fingerprint) {
+					a.mergeEpisodesFromLAN(merged)
+				}
 			})
 		}
 	})
 }
 
-func (a *app) pullHandoffFromPeer(peer lansync.Peer) {
-	if a.lan == nil {
-		return
-	}
-	a.lanActivePeerID = ""
-	a.lanSuppressUntil = time.Now().Add(2500 * time.Millisecond)
-	mgr := a.lan
-	a.run(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		st, err := mgr.FetchState(ctx, peer)
-		if err != nil {
-			a.update(func() { a.lanStatus = "Pull failed: " + err.Error(); a.refresh() })
-			return
-		}
-		if len(st.Queue) == 0 && st.Current == nil {
-			a.update(func() { a.lanStatus = peer.Name + " has nothing playing"; a.refresh() })
-			return
-		}
-		items := st.Queue
-		idx := st.Index
-		if len(items) == 0 && st.Current != nil {
-			items = []lansync.TrackDTO{*st.Current}
-			idx = 0
-		}
-		// Pause the remote peer so playback moves cleanly to Desktop, and tell it Desktop is now active.
-		_, _ = mgr.SendControl(ctx, peer, lansync.ControlCommand{
-			Action:           "pause",
-			ControllerPeerID: a.settings.DeviceID,
-		})
-		(&appLANHandler{a: a}).ApplyHandoff(lansync.HandoffPayload{
-			Items:           items,
-			Index:           idx,
-			PositionMs:      st.PositionMs,
-			Source:          st.Source,
-			PlayImmediately: true,
-			Episodes:        st.Episodes,
-		})
-		a.update(func() { a.lanStatus = "Continuing from " + peer.Name; a.refresh() })
-	})
-}
-
-func (a *app) refreshLANRemoteStates() {
-	if a.lan == nil || len(a.lanPeers) == 0 {
-		return
-	}
-	mgr := a.lan
-	peers := append([]lansync.Peer(nil), a.lanPeers...)
-	a.run(func() {
-		for _, peer := range peers {
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			st, err := mgr.FetchState(ctx, peer)
-			cancel()
-			if err == nil {
-				p := peer
-				s := st
-				a.update(func() {
-					if a.lanRemoteStates == nil {
-						a.lanRemoteStates = make(map[string]lansync.PeerState)
-					}
-					a.lanRemoteStates[p.ID] = s
-					if p.ID == a.lanActivePeerID {
-						a.syncUIFromRemotePeerState(s)
-					}
-					a.refresh()
-				})
-			}
-		}
-	})
-}
-
-func (a *app) syncEpisodesWithPeers() {
-	if a.lan == nil || len(a.lanPeers) == 0 {
-		return
-	}
-	mgr := a.lan
-	peers := append([]lansync.Peer(nil), a.lanPeers...)
-	local := a.localEpisodesDTO()
-	a.run(func() {
-		for _, peer := range peers {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			merged, err := mgr.SyncEpisodes(ctx, peer, local)
-			cancel()
-			if err == nil && len(merged) > 0 {
-				a.callMain(func() {
-					a.mergeEpisodesFromLAN(merged)
-				})
-			}
-		}
-	})
-}
-
 func (a *app) sendRemoteControl(peer lansync.Peer, cmd lansync.ControlCommand) {
-	if a.lan == nil {
+	if !a.isPairedLANPeer(peer.ID) {
 		return
 	}
-	mgr := a.lan
+	mgr, fingerprint := a.lan, a.settings.PairedPeerPin
 	a.run(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		st, err := mgr.SendControl(ctx, peer, cmd)
 		a.update(func() {
-			if err != nil {
-				a.lanStatus = "Control failed: " + err.Error()
+			if !a.sameLANPair(mgr, peer.ID, fingerprint) {
+				return
+			}
+			if err != nil || st.DeviceID != peer.ID {
+				a.lanStatus = "Could not control the paired device."
 			} else {
-				if a.lanRemoteStates == nil {
-					a.lanRemoteStates = make(map[string]lansync.PeerState)
-				}
-				a.lanRemoteStates[peer.ID] = st
-				if peer.ID == a.lanActivePeerID {
-					a.syncUIFromRemotePeerState(st)
-				}
+				a.saveLANPeerState(st)
 			}
 			a.refresh()
 		})
@@ -721,7 +703,7 @@ func (a *app) lanSyncSetting(c *ui.Context) {
 	sc := m3.Of(c).Scheme
 	ui.Column(c.Key("lan-sync")).Gap(6).Children(func() {
 		on := a.lanSyncEnabled()
-		a.desktopSwitch(c, "Echo Connect (LAN Sync)", "Discover Echo Music on your Wi-Fi for instant playback handoff, remote control, and podcast progress sync.",
+		a.desktopSwitch(c, "Echo Connect (LAN Sync)", "Connect to a paired device for encrypted playback handoff, remote control, and sync.",
 			on, func(v bool) {
 				a.settings.LANSync = &v
 				a.syncLANSync()
@@ -732,7 +714,17 @@ func (a *app) lanSyncSetting(c *ui.Context) {
 			} else if a.lan != nil {
 				m3.Text(c, m3.BodySmall, "Discoverable on Wi-Fi as "+a.lan.DeviceName()).TextColor(sc.OnSurfaceVariant)
 			}
-			if a.lanStatus != "" && !strings.Contains(a.lanStatus, "http://") {
+			if a.lan != nil {
+				ui.Row(c).Gap(8).Children(func() {
+					if m3.Button(c, m3.ButtonSpec{Label: "Pair a device", Kind: m3.Tonal, Key: "lan-pair-device"}).Clicked() {
+						a.showLANPairing()
+					}
+					if a.isPairedLANPeer(a.settings.PairedPeerID) && m3.Button(c, m3.ButtonSpec{Label: "Unpair device", Kind: m3.TextOnly, Key: "lan-unpair-device"}).Clicked() {
+						a.unpairLAN()
+					}
+				})
+			}
+			if a.lanStatus != "" {
 				m3.Text(c, m3.BodySmall, a.lanStatus).TextColor(sc.Primary)
 			}
 			if len(a.lanPeers) == 0 {
@@ -742,13 +734,13 @@ func (a *app) lanSyncSetting(c *ui.Context) {
 					for _, peer := range a.lanPeers {
 						p := peer
 						isLive := a.lanActivePeerID == p.ID
-						isPaired := a.settings.PairedPeerID == p.ID
+						isPaired := a.isPairedLANPeer(p.ID)
 						st, hasState := a.lanRemoteStates[p.ID]
 						peerIcon := m3.IconComputer
 						if p.Platform == "android" {
 							peerIcon = m3.IconSmartphone
 						}
-						card := ui.Column(c.Key("lan-peer-"+p.ID)).Gap(10).Padding(12).Radius(m3.Medium).Background(sc.SurfaceContainer)
+						card := ui.Column(c.Key("lan-peer-" + p.ID)).Gap(10).Padding(12).Radius(m3.Medium).Background(sc.SurfaceContainer)
 						if isLive || isPaired {
 							card.Border(1, sc.Primary.Alpha(0.5))
 						}
@@ -761,14 +753,19 @@ func (a *app) lanSyncSetting(c *ui.Context) {
 								ui.Icon(c, peerIcon).FontSize(22).TextColor(iconColor).Shrink(0)
 								ui.Column(c).Grow(1).Gap(2).Children(func() {
 									title := p.Name
-									if isPaired {
-										title += " · Paired"
+									if isPaired && hasState {
+										title = st.DeviceName + " · Connected"
+									} else if isPaired {
+										title += " · Card saved"
 									}
 									if isLive {
 										title += " · Active"
 									}
 									m3.Text(c, m3.BodyMedium, title).TextColor(sc.OnSurface).FontWeight(500)
-									sub := "Ready on Wi-Fi"
+									sub := "Nearby device"
+									if isPaired && !hasState {
+										sub = "Exchange pairing cards on both devices to connect."
+									}
 									if hasState && st.Current != nil && st.Current.Title != "" {
 										sub = st.Current.Title + " — " + st.Current.Artist
 									}
@@ -776,7 +773,7 @@ func (a *app) lanSyncSetting(c *ui.Context) {
 								})
 							})
 							ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-								if isPaired {
+								if isPaired && hasState {
 									syncLabel := "Force Sync"
 									if a.lanSyncBusy {
 										syncLabel = "Syncing..."
@@ -806,13 +803,6 @@ func (a *app) lanSyncSetting(c *ui.Context) {
 												a.pullHandoffFromPeer(p)
 											}
 										}
-									}
-									if m3.Button(c, m3.ButtonSpec{Label: "Unpair", Kind: m3.TextOnly, Key: "lan-unpair-" + p.ID}).Clicked() {
-										a.unpairPeer(p)
-									}
-								} else {
-									if m3.Button(c, m3.ButtonSpec{Label: "Pair", Kind: m3.Tonal, Key: "lan-pair-" + p.ID}).Clicked() {
-										a.startDesktopPairing(p)
 									}
 								}
 							})

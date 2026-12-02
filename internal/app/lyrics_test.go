@@ -3,15 +3,17 @@ package app
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"github.com/EchoMusicApp/Echo-Music/internal/credits"
+	"github.com/EchoMusicApp/Echo-Music/internal/lansync"
 	"github.com/EchoMusicApp/Echo-Music/internal/lyrics"
-	"github.com/EchoMusicApp/Echo-Music/internal/playstate"
 	"github.com/EchoMusicApp/Echo-Music/internal/m3"
+	"github.com/EchoMusicApp/Echo-Music/internal/playstate"
 	"github.com/EchoMusicApp/Echo-Music/internal/youtube"
 )
 
@@ -142,6 +144,59 @@ func TestLyricsUseTheArtistKnownForTheTrack(t *testing.T) {
 	a.loadLyrics()
 	if asked.Artist != "Don Toliver" || asked.Album != "OCTANE" || asked.Duration != 154*time.Second {
 		t.Fatalf("the lyrics were looked up as %+v", asked)
+	}
+}
+
+func TestEchoConnectLyricsFollowTheRemotePlayer(t *testing.T) {
+	a := newTestApp(t)
+	a.lan = new(lansync.Manager)
+	a.settings.PairedPeerID, a.settings.PairedPeerPin = "phone", "test-pin"
+	a.lanPeers = []lansync.Peer{{ID: "phone"}}
+	a.lanActivePeerID = "phone"
+	a.nowPlaying.open, a.nowPlaying.tab = true, tabLyrics
+	var requestedTitles []string
+	a.lyricsSource = func(_ context.Context, query lyrics.Query) (lyrics.Result, error) {
+		requestedTitles = append(requestedTitles, query.Title)
+		return lyrics.Result{Synced: []lyrics.Line{
+			{At: 0, Text: "Opening line"},
+			{At: 20 * time.Second, Text: "Current line"},
+			{At: 21 * time.Second, Text: "Next line"},
+			{At: 22 * time.Second, Text: "Later line"},
+		}}, nil
+	}
+
+	state := lansync.PeerState{
+		DeviceID: "phone", Playing: true, PositionMs: 20_600, DurationMs: 180_000,
+		Current: &lansync.TrackDTO{VideoID: "remote-track", Title: "First song"},
+	}
+	a.saveLANPeerState(state)
+	if a.nowPlaying.lyrics.videoID != "remote-track" {
+		t.Fatal("the open lyrics view did not load the remote track")
+	}
+	tt := ui.NewTester(a.syncedLyrics, 400, 400)
+	if got := a.nowPlaying.lyrics.followed; got != 1 {
+		t.Fatalf("followed line = %d at the remote position, want 1", got)
+	}
+	tt.Advance(600 * time.Millisecond)
+	if got := a.nowPlaying.lyrics.followed; got != 2 {
+		t.Fatalf("followed line = %d between remote polls, want 2", got)
+	}
+	tt.Advance(2 * time.Second)
+	if got := a.nowPlaying.lyrics.followed; got != 2 {
+		t.Fatalf("followed line = %d after remote updates stopped, want 2", got)
+	}
+
+	state.Playing, state.PositionMs = false, 20_500
+	a.saveLANPeerState(state)
+	tt.Frame()
+	tt.Advance(time.Second)
+	if got := a.nowPlaying.lyrics.followed; got != 1 {
+		t.Fatalf("followed line = %d after the remote player paused and sought, want 1", got)
+	}
+	state.Current = &lansync.TrackDTO{VideoID: "second-track", Title: "Second song"}
+	a.saveLANPeerState(state)
+	if !slices.Equal(requestedTitles, []string{"First song", "Second song"}) {
+		t.Fatalf("looked up lyrics for %q", requestedTitles)
 	}
 }
 

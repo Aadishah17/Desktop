@@ -478,7 +478,7 @@ func (a *app) notchLyrics(c *ui.Context) {
 			}
 		})
 	case len(l.synced) > 0:
-		now := lyrics.IndexAt(l.synced, a.playbackPosition())
+		now := lyrics.IndexAt(l.synced, a.lyricsPlaybackPosition(c))
 		motion := m3.EffectsSlow.Motion()
 		motion.Position = true
 		motion.Enter = &ui.Motion{Y: 8}

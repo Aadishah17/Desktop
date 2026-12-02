@@ -235,10 +235,7 @@ func (a *app) fullScreenLyrics(c *ui.Context) {
 		return
 	}
 	if len(l.synced) > 0 {
-		at := a.playbackPosition()
-		if a.player.Playing() {
-			c.AnimationFrame()
-		}
+		at := a.lyricsPlaybackPosition(c)
 		now := lyrics.IndexAt(l.synced, at)
 		if fs.followed != now {
 			fs.followed, fs.center = now, true

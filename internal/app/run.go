@@ -120,7 +120,7 @@ func Run() {
 		a.syncLANSync()
 		a.every(30*time.Second, func() { a.update(a.syncEpisodesWithPeers) })
 		a.every(5*time.Minute, func() { a.update(a.syncWithPairedPeer) })
-		a.every(1*time.Second, func() { a.update(a.refreshLANRemoteStates) })
+		a.every(lanStatePollInterval, func() { a.update(a.refreshLANRemoteStates) })
 		a.watchSession()
 		a.every(flushInterval, func() { a.update(a.flushScrobbles) })
 		a.desktop.win.OnClosed(a.stopTicking)

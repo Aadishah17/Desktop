@@ -47,6 +47,7 @@ type app struct {
 	lan              *lansync.Manager
 	lanPeers         []lansync.Peer
 	lanRemoteStates  map[string]lansync.PeerState
+	lanRemoteStateAt time.Time
 	lanActivePeerID  string
 	lanSuppressUntil time.Time
 	lanHandoff       task

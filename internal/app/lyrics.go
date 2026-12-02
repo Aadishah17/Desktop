@@ -4,13 +4,14 @@ import (
 	"cmp"
 	"context"
 	"log"
+	"math"
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/EchoMusicApp/Echo-Music/internal/lyrics"
 	"github.com/EchoMusicApp/Echo-Music/internal/m3"
 	"github.com/EchoMusicApp/Echo-Music/internal/youtube"
+	"github.com/egoist/mygo/ui"
 )
 
 type lyricsState struct {
@@ -254,14 +255,35 @@ const lyricMeasure = 620
 
 const lyricFade = 64
 
+func (a *app) lyricsPlaybackPosition(c *ui.Context) time.Duration {
+	if peer, ok := a.activeLANPeer(); ok {
+		state := a.lanRemoteStates[peer.ID]
+		const maxPositionMs = math.MaxInt64 / int64(time.Millisecond)
+		positionMs := min(max(state.PositionMs, 0), maxPositionMs)
+		if state.Playing && !a.lanRemoteStateAt.IsZero() {
+			// Use the local receipt time and advance by at most one polling interval.
+			elapsed := min(max(c.Now().Sub(a.lanRemoteStateAt), 0), lanStatePollInterval)
+			positionMs = min(positionMs+elapsed.Milliseconds(), maxPositionMs)
+			if elapsed < lanStatePollInterval {
+				c.AnimationFrame()
+			}
+		}
+		if state.DurationMs > 0 {
+			positionMs = min(positionMs, state.DurationMs)
+		}
+		return time.Duration(positionMs) * time.Millisecond
+	}
+	if a.player.Playing() {
+		c.AnimationFrame()
+	}
+	return a.playbackPosition()
+}
+
 func (a *app) syncedLyrics(c *ui.Context) {
 	sc := m3.Of(c).Scheme
 	l := &a.nowPlaying.lyrics
 	scroll := &a.nowPlaying.lyricsScroll
-	at := a.playbackPosition()
-	if a.player.Playing() {
-		c.AnimationFrame()
-	}
+	at := a.lyricsPlaybackPosition(c)
 	now := lyrics.IndexAt(l.synced, at)
 	if l.followed != now {
 		l.followed, l.centerPending = now, true

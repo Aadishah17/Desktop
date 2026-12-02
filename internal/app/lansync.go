@@ -16,6 +16,8 @@ import (
 	"github.com/EchoMusicApp/Echo-Music/internal/youtube"
 )
 
+const lanStatePollInterval = time.Second
+
 func (a *app) lanSyncEnabled() bool {
 	return a.settings.LANSync == nil || *a.settings.LANSync
 }
@@ -426,6 +428,7 @@ func (a *app) syncUIFromRemotePeerState(st lansync.PeerState) {
 	if a.lanActivePeerID == "" || st.DeviceID != a.lanActivePeerID {
 		return
 	}
+	previousTrack, previousTotal := a.current.VideoID, a.total
 	if st.Current != nil && st.Current.VideoID != "" {
 		item := trackDTOToMusicItem(*st.Current)
 		if a.current.VideoID != item.VideoID || a.current.Title != item.Title {
@@ -462,6 +465,12 @@ func (a *app) syncUIFromRemotePeerState(st lansync.PeerState) {
 				idx = 0
 			}
 			a.queue.replace(items[idx], items, idx, st.Source)
+		}
+	}
+	if previousTrack != a.current.VideoID || (previousTotal <= 0 && a.total > 0) {
+		panelLyrics := (a.nowPlaying.open || a.nowPlaying.miniOpen) && a.nowPlaying.tab == tabLyrics
+		if panelLyrics || a.notch.expanded || (a.fullScreen.open && a.fullScreen.lyricsMode) {
+			a.loadLyrics()
 		}
 	}
 }
@@ -650,6 +659,7 @@ func (a *app) saveLANPeerState(st lansync.PeerState) {
 		a.lanRemoteStates = make(map[string]lansync.PeerState)
 	}
 	a.lanRemoteStates[st.DeviceID] = st
+	a.lanRemoteStateAt = time.Now()
 	a.syncUIFromRemotePeerState(st)
 }
 

@@ -102,6 +102,7 @@ func (a *app) onNavigate() {
 	a.pull = pullState{}
 	location := a.router.Location()
 	r, id := a.route()
+	guestLibrary := r.id == routeLibrary && !a.signedIn()
 	if r.open != nil {
 		r.open(a)
 	}
@@ -113,6 +114,9 @@ func (a *app) onNavigate() {
 	}
 	if page, ok := a.pages.Get(location); ok && (r.id == routeSearch || r.load == nil || page.fresh(time.Now())) {
 		a.page, a.list = page, page.list
+		if guestLibrary {
+			a.loadPage(r, id)
+		}
 		return
 	}
 	a.list = &ui.ListState{}
@@ -122,7 +126,7 @@ func (a *app) onNavigate() {
 	if r.isDetail() {
 		a.page.detail, _ = a.details.Get(a.path())
 	}
-	if r.load != nil && (r.needsAccount == nil || a.signedIn()) {
+	if r.load != nil && (r.needsAccount == nil || a.signedIn() || guestLibrary) {
 		a.loadPage(r, id)
 	}
 }
@@ -142,6 +146,10 @@ func (a *app) openTarget(target youtube.Target, heading detail) {
 }
 
 func (a *app) loadPage(r *route, id string) {
+	if r.id == routeLibrary && !a.signedIn() {
+		a.applyPage(a.page, r, a.path(), a.client(), &youtube.BrowseResult{}, false)
+		return
+	}
 	if r.id == routePlaylist && strings.HasPrefix(id, "synced:") {
 		if res := a.syncedPlaylistBrowseResult(id); res != nil {
 			a.applyPage(a.page, r, a.path(), a.client(), res, false)

@@ -5,8 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"github.com/EchoMusicApp/Echo-Music/internal/lansync"
 	"github.com/EchoMusicApp/Echo-Music/internal/youtube"
 )
 
@@ -114,6 +116,63 @@ func TestSignedOutHasNoLibraryButtons(t *testing.T) {
 	a.toggleLibrary(youtube.LibraryState{ID: fakeAlbumPlaylist}, "x")
 	if likeWrites.Load() != 0 {
 		t.Fatalf("a signed-out save wrote %d times", likeWrites.Load())
+	}
+}
+
+func TestSignedOutLibraryShowsPlaylistsAfterSync(t *testing.T) {
+	resetFakes()
+	t.Cleanup(resetFakes)
+	libraryLoads.Store(0)
+	mygo.App.SetPath(mygo.PathUserData, t.TempDir())
+	t.Cleanup(func() { mygo.App.SetPath(mygo.PathUserData, "") })
+	a := newTestApp(t)
+	a.router.Push("/library")
+	tt := ui.NewTester(a.view, 1180, 850)
+	tt.Frame()
+	if !tt.HasText("Your library lives here") {
+		t.Fatalf("an empty signed-out library did not prompt for sign-in: %q", tt.Texts())
+	}
+
+	a.applyIncomingSyncBundle(lansync.SyncBundle{
+		LocalPlaylists: []lansync.PlaylistSyncDTO{{
+			SyncID: "local:phone-favorites",
+			Title:  "Phone Favorites",
+			Tracks: []lansync.TrackDTO{{VideoID: "phone-song", Title: "Phone Song"}},
+		}},
+	})
+	tt.Frame()
+	if !tt.HasText("Phone Favorites") || tt.HasText("Your library lives here") || tt.HasText("New playlist") {
+		t.Fatalf("a signed-out library did not show only its synced playlists: %q", tt.Texts())
+	}
+	if err := tt.Click("Phone Favorites"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Phone Song") || libraryLoads.Load() != 0 {
+		t.Fatalf("opening the synced playlist made %d cloud library reads and showed %q", libraryLoads.Load(), tt.Texts())
+	}
+
+	a.applyIncomingSyncBundle(lansync.SyncBundle{
+		LocalPlaylists: []lansync.PlaylistSyncDTO{{SyncID: "local:phone-favorites", Title: "New Favorites"}},
+	})
+	a.router.Back()
+	tt.Frame()
+	if !tt.HasText("New Favorites") || tt.HasText("Phone Favorites") || libraryLoads.Load() != 0 {
+		t.Fatalf("returning to the library missed the latest playlist update: %q", tt.Texts())
+	}
+}
+
+func TestSignedInLibraryIncludesSyncedPlaylists(t *testing.T) {
+	resetFakes()
+	t.Cleanup(resetFakes)
+	libraryLoads.Store(0)
+	a := signedInApp(t)
+	a.syncedPlaylists = []lansync.PlaylistSyncDTO{{SyncID: "local:phone-favorites", Title: "Phone Favorites"}}
+	a.router.Push("/library")
+	tt := ui.NewTester(a.view, 1180, 850)
+	tt.Frame()
+	if !tt.HasText("Hype") || !tt.HasText("Phone Favorites") || !tt.HasText("New playlist") || libraryLoads.Load() != 1 {
+		t.Fatalf("the signed-in library made %d cloud library reads and showed %q", libraryLoads.Load(), tt.Texts())
 	}
 }
 

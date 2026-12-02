@@ -191,8 +191,12 @@ func (a *app) applyIncomingSyncBundle(bundle lansync.SyncBundle) {
 	}
 	a.lanStatus = summary
 	a.appendSyncLog(summary)
-	if r, _ := a.route(); r.id == routeLibrary {
-		a.navigate(routeLibrary)
+	if r, id := a.route(); r.id == routeLibrary {
+		if !a.signedIn() && a.location == a.router.Location() && localCount+spotifyCount > 0 {
+			a.loadPage(r, id)
+		} else {
+			a.navigate(routeLibrary)
+		}
 	}
 }
 

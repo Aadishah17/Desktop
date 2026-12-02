@@ -115,6 +115,7 @@ type rowsKey struct {
 	excludeAI    bool
 	filter       string
 	sort         playlistSort
+	newPlaylist  bool
 }
 
 func (a *app) syncRows() {
@@ -135,6 +136,9 @@ func (a *app) syncRows() {
 	}
 	if r.id == routeSearch {
 		key.submitted, key.top = a.search.submitted, a.search.top
+	}
+	if r.id == routeLibrary {
+		key.newPlaylist = a.signedIn()
 	}
 	if r.id == routePlaylist {
 		key.filter, key.sort = a.detailFilter, a.detailSort
@@ -408,7 +412,7 @@ func buildRows(rows []row, playable []youtube.MusicItem, r *route, s *pageState,
 		if r.grid && kind == rowCards {
 			kind = rowGrid
 		}
-		if r.id == routeLibrary && !placed && (kind == rowGrid || kind == rowCards) {
+		if key.newPlaylist && !placed && (kind == rowGrid || kind == rowCards) {
 			items = append([]youtube.MusicItem{newPlaylistItem}, items...)
 			placed = true
 		}

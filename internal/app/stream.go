@@ -249,7 +249,15 @@ func (a *app) followed(tag string) {
 		if a.signedIn() {
 			startAt = max(startAt, episodeProgressPosition(item, found.total))
 		}
-		if startAt > 0 && !a.lanHandoffPaused {
+		if startAt > 0 && a.lanHandoffPaused {
+			// The preloaded decoder starts at zero. Keep the episode at its saved position
+			// so the handoff snapshot and any later local restart both use that position.
+			a.player.Stop()
+			a.scrub, a.resumeID = startAt.Seconds(), item.VideoID
+			a.afterEnter(item, changed)
+			return
+		}
+		if startAt > 0 {
 			a.seek(startAt)
 		}
 	}

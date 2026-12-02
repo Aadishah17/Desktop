@@ -8,11 +8,48 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestMessageLimitUsesEncodedBytes(t *testing.T) {
+	auth := requestAuthorization{valid: func() bool { return true }}
+	full := strings.Repeat("é", (maxMessageBytes-2)/2)
+	oversized := full + "!"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var input string
+		if r.Method == http.MethodGet {
+			auth.writeReply(w, oversized)
+		} else if auth.decodeRequest(w, r, &input) {
+			auth.writeReply(w, input)
+		}
+	}))
+	defer server.Close()
+
+	var reply string
+	if err := requestJSON(t.Context(), server.Client(), server.URL, http.MethodPost, full, &reply); err != nil || reply != full {
+		t.Fatalf("message at the wire limit did not round trip: %v", err)
+	}
+	if err := requestJSON(t.Context(), server.Client(), server.URL, http.MethodPost, oversized, &reply); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("oversized outgoing message returned %v", err)
+	}
+	if err := requestJSON(t.Context(), server.Client(), server.URL, http.MethodGet, nil, &reply); !errors.Is(err, ErrMessageTooLarge) {
+		t.Fatalf("oversized reply returned %v", err)
+	}
+
+	encoded, err := json.Marshal(oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequest(http.MethodPost, "/v1/sync", strings.NewReader(string(encoded)))
+	recorder := httptest.NewRecorder()
+	if auth.decodeRequest(recorder, request, &reply) || recorder.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized inbound message returned HTTP %d", recorder.Code)
+	}
+}
 
 type fakeHandler struct {
 	state    PeerState

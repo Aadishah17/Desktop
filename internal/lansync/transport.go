@@ -18,6 +18,9 @@ import (
 
 const maxMessageBytes = 4 << 20
 
+// ErrMessageTooLarge reports an Echo Connect request or response over the wire limit.
+var ErrMessageTooLarge = errors.New("Echo Connect message exceeds 4 MiB")
+
 type pairingSnapshot struct {
 	peerPin
 	revision uint64
@@ -94,12 +97,25 @@ func (a requestAuthorization) check(w http.ResponseWriter) bool {
 }
 
 func (a requestAuthorization) decodeRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMessageBytes))
-	if err := decoder.Decode(dst); err != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
-		http.Error(w, "invalid Echo Connect message", http.StatusBadRequest)
+	if r.ContentLength > maxMessageBytes {
+		http.Error(w, ErrMessageTooLarge.Error(), http.StatusRequestEntityTooLarge)
 		return false
 	}
-	return a.check(w)
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxMessageBytes))
+	err := decoder.Decode(dst)
+	if err == nil {
+		err = decoder.Decode(new(json.RawMessage))
+		if err == io.EOF {
+			return a.check(w)
+		}
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		http.Error(w, ErrMessageTooLarge.Error(), http.StatusRequestEntityTooLarge)
+		return false
+	}
+	http.Error(w, "invalid Echo Connect message", http.StatusBadRequest)
+	return false
 }
 
 func (a requestAuthorization) writeReply(w http.ResponseWriter, reply any) {
@@ -109,6 +125,10 @@ func (a requestAuthorization) writeReply(w http.ResponseWriter, reply any) {
 		return
 	}
 	if a.check(w) {
+		if len(data) > maxMessageBytes {
+			http.Error(w, ErrMessageTooLarge.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(data)
 	}
@@ -220,6 +240,9 @@ func requestJSON(ctx context.Context, client *http.Client, url, method string, b
 		if err != nil {
 			return err
 		}
+		if len(encoded) > maxMessageBytes {
+			return ErrMessageTooLarge
+		}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(encoded))
 	if err != nil {
@@ -233,6 +256,9 @@ func requestJSON(ctx context.Context, client *http.Client, url, method string, b
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusRequestEntityTooLarge {
+		return ErrMessageTooLarge
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("peer returned %s", resp.Status)
 	}
@@ -241,7 +267,7 @@ func requestJSON(ctx context.Context, client *http.Client, url, method string, b
 		return err
 	}
 	if len(data) > maxMessageBytes {
-		return errors.New("Echo Connect response exceeds size limit")
+		return ErrMessageTooLarge
 	}
 	return json.Unmarshal(data, out)
 }

@@ -51,6 +51,7 @@ type app struct {
 	lanActivePeerID  string
 	lanSuppressUntil time.Time
 	lanHandoff       task
+	lanHandoffSend   task
 	lanHandoffPaused bool
 	lanPairRevision  uint64
 	lanError         string

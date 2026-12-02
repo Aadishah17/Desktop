@@ -7,8 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/EchoMusicApp/Echo-Music/internal/lansync"
+	"github.com/EchoMusicApp/Echo-Music/internal/playstate"
 	"github.com/EchoMusicApp/Echo-Music/internal/settings"
 	"github.com/EchoMusicApp/Echo-Music/internal/youtube"
 )
@@ -69,12 +71,14 @@ func TestEchoConnectUnpairAfterHandoffAcceptedLeavesSourcePaused(t *testing.T) {
 	}
 	a.settings.PairedPeerID, a.settings.PairedPeerPin = receiverID, receiverPin
 	accepted := make(chan bool, 1)
+	reply := make(chan struct{})
 	handler.accept = func(payload lansync.HandoffPayload, authorized func() bool) lansync.PeerState {
 		if !authorized() || len(payload.Items) != 1 || payload.Items[0].VideoID != "playing-track" || !payload.PlayImmediately {
 			t.Errorf("receiver got an invalid handoff: %+v", payload)
 			return lansync.PeerState{}
 		}
 		accepted <- a.player.Playing()
+		<-reply
 		// Unpair after accepting playback, but before the receiver can send its reply.
 		if err := receiver.SetPairedPeer("", ""); err != nil {
 			t.Error(err)
@@ -91,16 +95,39 @@ func TestEchoConnectUnpairAfterHandoffAcceptedLeavesSourcePaused(t *testing.T) {
 	t.Cleanup(a.lan.Stop)
 	peer := lansync.Peer{ID: receiverID, Host: "127.0.0.1", Port: receiver.Port()}
 
+	var send func()
+	a.run = func(work func()) {
+		if a.lanHandoffSend.busy() {
+			send = work
+			return
+		}
+		work()
+	}
 	a.sendHandoffToPeer(peer)
+	if send == nil {
+		t.Fatalf("the handoff never started sending: %s", a.lanStatus)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		send()
+	}()
 
 	select {
 	case sourcePlaying := <-accepted:
 		if sourcePlaying {
 			t.Error("the source was still playing when the receiver accepted playback")
 		}
-	default:
+	case <-done:
+		close(reply)
 		t.Fatalf("the receiver did not accept the handoff: %s", a.lanStatus)
 	}
+	a.togglePlayLocal()
+	if !a.player.Paused() || !a.lanHandoffSend.busy() {
+		t.Error("local Play resumed the source or abandoned the accepted handoff")
+	}
+	close(reply)
+	<-done
 	if a.lanStatus != "Could not confirm the playback handoff." {
 		t.Fatalf("expected the revoked reply to fail, got %q", a.lanStatus)
 	}
@@ -108,7 +135,7 @@ func TestEchoConnectUnpairAfterHandoffAcceptedLeavesSourcePaused(t *testing.T) {
 		t.Fatal("lost reply attached the remote controller")
 	}
 	a.unpairLAN()
-	if !a.player.Paused() || a.lanHandoff.busy() {
+	if !a.player.Paused() || a.lanHandoff.busy() || a.lanHandoffSend.busy() {
 		t.Fatal("unpair must leave the source paused and cancel the handoff")
 	}
 }
@@ -198,6 +225,42 @@ func TestEchoConnectUnmatchedAdvanceKeepsHandoffPaused(t *testing.T) {
 	a.followed("removed-track")
 	if !a.lanHandoffPaused || a.current.VideoID != "source-track" {
 		t.Fatal("an outdated advance replaced the paused source")
+	}
+}
+
+func TestEchoConnectFailedStreamRestartsAtTheHandoffPosition(t *testing.T) {
+	a, _ := tonesApp(t, 30)
+	a.current = youtube.MusicItem{VideoID: "source-track"}
+	a.queue.replace(a.current, []youtube.MusicItem{a.current}, 0, "")
+	const pausedAt = 12 * time.Second
+	if err := a.player.PlayAt(filepath.Join(t.TempDir(), "unavailable.wav"), pausedAt, true); err != nil {
+		t.Fatal(err)
+	}
+	a.pauseForLANHandoff()
+	pollUntil(t, a, "the paused source decoder to fail", func() bool { return a.player.Failure() != "" })
+	a.resumeLocal()
+	if !a.player.Playing() || a.player.Position() < pausedAt || a.lanHandoffPaused {
+		t.Fatalf("the restarted source is playing=%v at %v, want playing at %v", a.player.Playing(), a.player.Position(), pausedAt)
+	}
+}
+
+func TestEchoConnectPausedAdvancePreservesEpisodePosition(t *testing.T) {
+	a, _ := tonesApp(t, 30)
+	a.current = youtube.MusicItem{VideoID: "source-track"}
+	next := youtube.MusicItem{VideoID: "next-episode", Kind: youtube.KindEpisode}
+	a.queue.replace(a.current, []youtube.MusicItem{a.current, next}, 0, "")
+	const savedAt = 12 * time.Second
+	a.episodes = []playstate.Episode{{VideoID: next.VideoID, Position: savedAt}}
+	a.preloaded = preloadedAudio{id: next.VideoID}
+	a.pauseForLANHandoff()
+	a.followed(next.VideoID)
+	paused := a.buildLANPeerState()
+	if paused.Playing || paused.Current == nil || paused.Current.VideoID != next.VideoID || paused.PositionMs != savedAt.Milliseconds() {
+		t.Fatalf("the paused handoff snapshot lost the saved episode position: %+v", paused)
+	}
+	a.resumeLocal()
+	if !a.player.Playing() || a.player.Position() < savedAt {
+		t.Fatalf("the episode is playing=%v at %v, want playing at %v", a.player.Playing(), a.player.Position(), savedAt)
 	}
 }
 

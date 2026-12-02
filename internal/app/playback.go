@@ -86,7 +86,7 @@ func (a *app) playFrom(item youtube.MusicItem, tracks []youtube.MusicItem, index
 }
 
 func (a *app) playFromWithContinuation(item youtube.MusicItem, tracks []youtube.MusicItem, index int, options youtube.UpNextOptions, source, token string) {
-	if item.VideoID == "" {
+	if item.VideoID == "" || a.lanHandoffSend.busy() {
 		return
 	}
 	if peer, ok := a.activeLANPeer(); ok && time.Now().After(a.lanSuppressUntil) {
@@ -171,6 +171,9 @@ func (a *app) skipUnplayable(item youtube.MusicItem) {
 }
 
 func (a *app) startTrack(item youtube.MusicItem, automatic bool) {
+	if a.lanHandoffSend.busy() {
+		return
+	}
 	a.lanHandoff.stop()
 	a.aiCheck.stop()
 	a.stream.stop()
@@ -612,11 +615,15 @@ func (a *app) resume() {
 }
 
 func (a *app) resumeLocal() {
-	if a.starting() || a.player.Playing() {
+	if a.lanHandoffSend.busy() || a.starting() || a.player.Playing() {
 		return
 	}
 	a.lanHandoff.stop()
 	restart := a.lanHandoffPaused && a.player.Failure() != ""
+	if restart {
+		a.resumeID = a.current.VideoID
+		a.scrub = a.player.Position().Seconds()
+	}
 	a.lanHandoffPaused = false
 	if restart || a.playErr != "" || !a.player.Active() || a.player.Ended() {
 		if a.current.VideoID != "" {

@@ -182,6 +182,9 @@ func (h *appLANHandler) ApplyControl(cmd lansync.ControlCommand, authorized func
 
 func (h *appLANHandler) ApplyHandoff(payload lansync.HandoffPayload, authorized func() bool) lansync.PeerState {
 	return lanMain(h, authorized, func(a *app) lansync.PeerState {
+		if a.lanHandoffSend.busy() {
+			return lansync.PeerState{}
+		}
 		a.applyLANHandoff(payload)
 		a.refresh()
 		return a.buildLANPeerState()
@@ -526,7 +529,7 @@ func handoffPayload(st lansync.PeerState) lansync.HandoffPayload {
 }
 
 func (a *app) sendLANHandoff(peer lansync.Peer, snapshot func() lansync.HandoffPayload) {
-	if !a.isPairedLANPeer(peer.ID) {
+	if !a.isPairedLANPeer(peer.ID) || a.lanHandoffSend.busy() {
 		return
 	}
 	pair := a.currentLANPair()
@@ -552,7 +555,7 @@ func (a *app) sendLANHandoff(peer lansync.Peer, snapshot func() lansync.HandoffP
 			return
 		}
 		a.refresh()
-		startTask(a, &a.lanHandoff, 5*time.Second, func(ctx context.Context) (lansync.PeerState, error) {
+		startTask(a, &a.lanHandoffSend, 5*time.Second, func(ctx context.Context) (lansync.PeerState, error) {
 			return pair.manager.SendHandoff(ctx, peer, payload)
 		}, func(st lansync.PeerState, err error) {
 			if !a.sameLANPair(pair, peer.ID) {
@@ -594,7 +597,7 @@ func (a *app) pauseForLANHandoff() {
 }
 
 func (a *app) pullHandoffFromPeer(peer lansync.Peer) {
-	if !a.isPairedLANPeer(peer.ID) {
+	if !a.isPairedLANPeer(peer.ID) || a.lanHandoffSend.busy() {
 		return
 	}
 	pair, deviceID := a.currentLANPair(), a.settings.DeviceID
@@ -651,6 +654,7 @@ func (a *app) sameLANPair(pair lanPairing, id string) bool {
 func (a *app) invalidateLANPairing() {
 	a.lanPairRevision++
 	a.lanHandoff.stop()
+	a.lanHandoffSend.stop()
 	a.lanSync.stop()
 }
 

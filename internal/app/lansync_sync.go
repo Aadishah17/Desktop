@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -143,6 +144,9 @@ func (a *app) forceSyncWithPeer(peer lansync.Peer) {
 		}
 		if err != nil {
 			a.lanStatus = "Could not sync with the paired device."
+			if errors.Is(err, lansync.ErrMessageTooLarge) {
+				a.lanStatus = "The library exceeds Echo Connect’s 4 MiB transfer limit."
+			}
 			a.appendSyncLog(a.lanStatus)
 		} else {
 			a.applyIncomingSyncBundle(reply)

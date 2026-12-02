@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -16,6 +17,12 @@ import (
 type fakeHandler struct {
 	state    PeerState
 	episodes []EpisodeDTO
+}
+
+type unavailableEpisodeHandler struct{ fakeHandler }
+
+func (*unavailableEpisodeHandler) MergeEpisodes([]EpisodeDTO, func() bool) []EpisodeDTO {
+	return nil
 }
 
 func (f *fakeHandler) GetState(authorized func() bool) PeerState {
@@ -153,6 +160,46 @@ func TestPairedControlHandoffAndSync(t *testing.T) {
 	data, err := json.Marshal(synced)
 	if err != nil || strings.Contains(string(data), "test-only") || strings.Contains(string(data), "googleAccount") {
 		t.Fatalf("legacy account field was not discarded: %s, %v", data, err)
+	}
+}
+
+func TestHandoffReportsWhenNoConnectionWasMade(t *testing.T) {
+	sender := testManager(t, "sender", nil)
+	receiver := testManager(t, "receiver", &fakeHandler{state: PeerState{DeviceID: "receiver"}})
+	pairDevices(t, sender, receiver)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	listener.Close()
+
+	_, err = sender.SendHandoff(t.Context(), Peer{ID: "receiver", Host: "127.0.0.1", Port: port}, HandoffPayload{})
+	if !errors.Is(err, ErrHandoffNotSent) {
+		t.Fatalf("dial failure did not report that the command was unsent: %v", err)
+	}
+}
+
+func TestEpisodeSyncDistinguishesEmptyFromUnavailable(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		handler Handler
+		wantErr bool
+	}{
+		{"empty", &fakeHandler{}, false},
+		{"unavailable", &unavailableEpisodeHandler{}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := testManager(t, "desktop", test.handler)
+			phone := testManager(t, "phone", nil)
+			pairDevices(t, server, phone)
+			pairDevices(t, phone, server)
+			peer := startTestServer(t, server)
+			episodes, err := phone.SyncEpisodes(t.Context(), peer, nil)
+			if (err != nil) != test.wantErr || !test.wantErr && (episodes == nil || len(episodes) != 0) {
+				t.Fatalf("episode sync returned %v, %v", episodes, err)
+			}
+		})
 	}
 }
 

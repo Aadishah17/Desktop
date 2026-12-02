@@ -51,13 +51,14 @@ type app struct {
 	lanSuppressUntil time.Time
 	lanHandoff       task
 	lanHandoffPaused bool
+	lanPairRevision  uint64
 	lanError         string
 	lanStatus        string
 	pairDialog       *pairDialogState
 	syncedPlaylists  []lansync.PlaylistSyncDTO
 	lanSyncLogs      []string
 	lanLastSyncAt    time.Time
-	lanSyncBusy      bool
+	lanSync          task
 
 	settingsTab          int
 	settingsRailExpanded bool

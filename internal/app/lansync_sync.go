@@ -92,7 +92,7 @@ func (a *app) submitPairCode() {
 		a.refresh()
 		return
 	}
-	a.lanHandoff.stop()
+	a.invalidateLANPairing()
 	a.settings.PairedPeerID = id
 	a.settings.PairedPeerPin = fingerprint
 	a.settings.PairedPeerName = ""
@@ -105,7 +105,7 @@ func (a *app) submitPairCode() {
 }
 
 func (a *app) unpairLAN() {
-	a.lanHandoff.stop()
+	a.invalidateLANPairing()
 	if a.lan != nil {
 		_ = a.lan.SetPairedPeer("", "")
 		a.lanPeers = a.lan.Peers()
@@ -130,29 +130,24 @@ func (a *app) appendSyncLog(msg string) {
 }
 
 func (a *app) forceSyncWithPeer(peer lansync.Peer) {
-	if !a.isPairedLANPeer(peer.ID) || a.lanSyncBusy {
+	if !a.isPairedLANPeer(peer.ID) || a.lanSync.busy() {
 		return
 	}
-	a.lanSyncBusy = true
 	bundle := a.buildLocalSyncBundle()
-	mgr, fingerprint := a.lan, a.settings.PairedPeerPin
-	a.run(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		reply, err := mgr.SendSync(ctx, peer, bundle)
-		a.update(func() {
-			a.lanSyncBusy = false
-			if !a.sameLANPair(mgr, peer.ID, fingerprint) {
-				return
-			}
-			if err != nil || reply.SenderID != peer.ID {
-				a.lanStatus = "Could not sync with the paired device."
-				a.appendSyncLog(a.lanStatus)
-			} else {
-				a.applyIncomingSyncBundle(reply)
-			}
-			a.refresh()
-		})
+	pair := a.currentLANPair()
+	startTask(a, &a.lanSync, 15*time.Second, func(ctx context.Context) (lansync.SyncBundle, error) {
+		return pair.manager.SendSync(ctx, peer, bundle)
+	}, func(reply lansync.SyncBundle, err error) {
+		if !a.sameLANPair(pair, peer.ID) {
+			return
+		}
+		if err != nil {
+			a.lanStatus = "Could not sync with the paired device."
+			a.appendSyncLog(a.lanStatus)
+		} else {
+			a.applyIncomingSyncBundle(reply)
+		}
+		a.refresh()
 	})
 }
 

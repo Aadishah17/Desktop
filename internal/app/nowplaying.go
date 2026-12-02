@@ -462,15 +462,19 @@ func (a *app) renderDeviceMenu(c *ui.Context, anchor ui.Element, open *bool, key
 						}
 						ui.Icon(c, peerIcon).FontSize(16).TextColor(iconColor).Shrink(0)
 						m3.LabelMedium.Style(ui.Text(c, p.Name), false).Grow(1).SingleLine().TextColor(textColor)
-						if !isPaired || !connected {
+						if !isPaired {
 							m3.Text(c, m3.LabelSmall, "Pair device").TextColor(sc.OnSurfaceVariant)
+						} else if !connected {
+							m3.Text(c, m3.LabelSmall, "Retry connection").TextColor(sc.OnSurfaceVariant)
 						} else if isLive {
 							ui.Icon(c, m3.IconCheck).FontSize(16).TextColor(sc.Primary).Shrink(0)
 						}
 					})
 					if row.Clicked() {
-						if !isPaired || !connected {
+						if !isPaired {
 							a.showLANPairing()
+						} else if !connected {
+							a.refreshLANRemoteStates()
 						} else if !isLive {
 							if a.current.VideoID != "" {
 								a.sendHandoffToPeer(p)

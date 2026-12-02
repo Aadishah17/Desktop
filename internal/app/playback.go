@@ -171,6 +171,7 @@ func (a *app) skipUnplayable(item youtube.MusicItem) {
 }
 
 func (a *app) startTrack(item youtube.MusicItem, automatic bool) {
+	a.lanHandoff.stop()
 	a.aiCheck.stop()
 	a.stream.stop()
 	startAt, changed := a.enterTrack(item, automatic)
@@ -444,7 +445,7 @@ func (a *app) poll() {
 		}
 		return
 	}
-	if a.player.Ended() {
+	if !a.lanHandoffPaused && a.player.Ended() {
 		if !a.stream.busy() {
 			a.trackEnded()
 		}
@@ -551,6 +552,7 @@ func (a *app) seek(position time.Duration) {
 }
 
 func (a *app) seekLocal(position time.Duration) {
+	a.lanHandoff.stop()
 	a.scrobble.listen.Break()
 	a.seekTarget = position
 	if !a.seeking.busy() {
@@ -613,6 +615,7 @@ func (a *app) resumeLocal() {
 	if a.starting() || a.player.Playing() {
 		return
 	}
+	a.lanHandoff.stop()
 	restart := a.lanHandoffPaused && a.player.Failure() != ""
 	a.lanHandoffPaused = false
 	if restart || a.playErr != "" || !a.player.Active() || a.player.Ended() {
@@ -637,6 +640,7 @@ func (a *app) pause() {
 }
 
 func (a *app) pauseLocal() {
+	a.lanHandoff.stop()
 	a.player.Pause()
 	a.finishEpisodeProgress(false)
 	a.syncSystemMedia()

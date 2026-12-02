@@ -10,7 +10,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
+	"sync/atomic"
 	"time"
 )
 
@@ -130,11 +132,21 @@ func (m *Manager) SendControl(ctx context.Context, peer Peer, cmd ControlCommand
 	return out, err
 }
 
+// ErrHandoffNotSent indicates that the request did not obtain a connection.
+var ErrHandoffNotSent = errors.New("Echo Connect handoff was not sent")
+
 func (m *Manager) SendHandoff(ctx context.Context, peer Peer, payload HandoffPayload) (PeerState, error) {
+	var deliveryPossible atomic.Bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(httptrace.GotConnInfo) { deliveryPossible.Store(true) },
+	})
 	var out PeerState
 	err := m.request(ctx, peer, http.MethodPost, "/v1/handoff", payload, &out)
 	if err == nil && out.DeviceID != peer.ID {
 		err = errUntrustedPeer
+	}
+	if err != nil && !deliveryPossible.Load() {
+		err = errors.Join(ErrHandoffNotSent, err)
 	}
 	return out, err
 }

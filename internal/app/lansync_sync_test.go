@@ -104,9 +104,12 @@ func TestEchoConnectUnpairAfterHandoffAcceptedLeavesSourcePaused(t *testing.T) {
 	if a.lanStatus != "Could not confirm the playback handoff." {
 		t.Fatalf("expected the revoked reply to fail, got %q", a.lanStatus)
 	}
+	if a.lanActivePeerID != "" {
+		t.Fatal("lost reply attached the remote controller")
+	}
 	a.unpairLAN()
-	if !a.player.Paused() || a.lanHandoff.busy() || a.lanActivePeerID != "" {
-		t.Fatal("a lost reply must leave the source paused without attaching the remote controller")
+	if !a.player.Paused() || a.lanHandoff.busy() {
+		t.Fatal("unpair must leave the source paused and cancel the handoff")
 	}
 }
 
@@ -141,6 +144,60 @@ func TestEchoConnectLegacyPairingRequiresNewCard(t *testing.T) {
 	a := &app{settings: loaded, lan: new(lansync.Manager)}
 	if a.isPairedLANPeer("phone-test") {
 		t.Fatal("legacy pairing state enabled peer controls without a certificate fingerprint")
+	}
+}
+
+func TestEchoConnectPauseReplyUsesLocalQueue(t *testing.T) {
+	a := newTestApp(t)
+	a.lan = new(lansync.Manager)
+	a.settings.DeviceID = "desktop-test"
+	a.settings.PairedPeerID = "phone-test"
+	a.settings.PairedPeerPin = strings.Repeat("a", 64)
+	a.lanPeers = []lansync.Peer{{ID: "phone-test"}}
+	a.current = youtube.MusicItem{VideoID: "source-track"}
+	a.queue.replace(a.current, []youtube.MusicItem{a.current}, 0, "Source queue")
+	a.lanRemoteStates = map[string]lansync.PeerState{
+		"phone-test": {DeviceID: "phone-test", Current: &lansync.TrackDTO{VideoID: "remote-track"}},
+	}
+	handler := &appLANHandler{a: a, manager: a.lan}
+
+	paused := handler.ApplyControl(
+		lansync.ControlCommand{Action: "pause", ControllerPeerID: "phone-test"},
+		func() bool { return true },
+	)
+	if paused.Current == nil || paused.Current.VideoID != "source-track" || len(paused.Queue) != 1 ||
+		paused.Queue[0].VideoID != "source-track" || paused.Playing {
+		t.Fatalf("pause returned a different track or queue: %+v", paused)
+	}
+	if a.current.VideoID != "remote-track" || a.lanActivePeerID != "phone-test" {
+		t.Fatal("the controller did not attach after capturing the local queue")
+	}
+}
+
+func TestEchoConnectSameCardInvalidatesQueuedCompletion(t *testing.T) {
+	a := &app{
+		lan: new(lansync.Manager),
+		settings: settings.Settings{
+			PairedPeerID:  "phone-test",
+			PairedPeerPin: strings.Repeat("a", 64),
+		},
+	}
+	old := a.currentLANPair()
+	a.invalidateLANPairing()
+	if a.sameLANPair(old, "phone-test") || !a.sameLANPair(a.currentLANPair(), "phone-test") {
+		t.Fatal("queued work from the previous pairing is still current")
+	}
+}
+
+func TestEchoConnectUnmatchedAdvanceKeepsHandoffPaused(t *testing.T) {
+	a := newTestApp(t)
+	a.current = youtube.MusicItem{VideoID: "source-track"}
+	a.queue.replace(a.current, []youtube.MusicItem{a.current, {VideoID: "next-track"}}, 0, "")
+	a.lanHandoffPaused = true
+	a.run = func(func()) { t.Fatal("an outdated advance started a new track") }
+	a.followed("removed-track")
+	if !a.lanHandoffPaused || a.current.VideoID != "source-track" {
+		t.Fatal("an outdated advance replaced the paused source")
 	}
 }
 

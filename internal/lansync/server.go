@@ -116,6 +116,7 @@ type Handler interface {
 	GetState(authorized func() bool) PeerState
 	ApplyControl(cmd ControlCommand, authorized func() bool) PeerState
 	ApplyHandoff(payload HandoffPayload, authorized func() bool) PeerState
+	// MergeEpisodes returns nil when the queued merge could not run.
 	MergeEpisodes(episodes []EpisodeDTO, authorized func() bool) []EpisodeDTO
 	OnPeersChanged(peers []Peer)
 	ApplySyncBundle(bundle SyncBundle, authorized func() bool) SyncBundle
@@ -417,6 +418,12 @@ func (m *Manager) handleEpisodesSync(w http.ResponseWriter, r *http.Request, aut
 		return
 	}
 	merged := m.handler.MergeEpisodes(payload.Episodes, auth.valid)
+	if merged == nil {
+		if auth.check(w) {
+			http.Error(w, "Echo Connect episode sync unavailable", http.StatusServiceUnavailable)
+		}
+		return
+	}
 	auth.writeReply(w, EpisodesSyncPayload{Episodes: merged})
 }
 

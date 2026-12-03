@@ -81,6 +81,7 @@ func appRoutes() []route {
 	return []route{
 		{
 			id: routeHome, empty: emptyMessage{"Nothing to show yet", "YouTube Music returned an empty home page."}, pattern: "/home", title: "Home", rail: &railEntry{label: "Home", action: keymap.Home, icon: m3.IconHome, filled: m3.IconHomeFilled}, heading: greeting, nav: routeHome, source: "Home",
+			view: (*app).homePage,
 			load: func(ctx context.Context, c *youtube.Client, _ string, _ func(*youtube.BrowseResult)) (*youtube.BrowseResult, error) {
 				return c.GetHomeFeed(ctx)
 			},

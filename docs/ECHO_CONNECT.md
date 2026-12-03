@@ -45,6 +45,7 @@ Sign in to YouTube Music separately on each device.
   - When playing on your phone, Desktop's playerbar, scrubber, transport controls, volume slider, shuffle, repeat, and track clicks control your phone live.
   - When playing on Desktop, your phone's Full Player and MiniPlayer mirror Desktop's track, artwork, and live position — seeking, pausing, skipping, or picking a new song on your phone updates Desktop immediately.
 - **Move Playback (`Move here` / `Play on <Device>`)**: Transfers the full Up Next queue and exact millisecond position to the target device and switches the other device into remote controller mode.
+- **Continue here on Desktop Home** shows the paired Android phone's current track and position while it is playing. Select it to move the queue to Desktop once the phone confirms playback has paused.
 
 ---
 

@@ -618,6 +618,10 @@ func (a *app) pullHandoffFromPeer(peer lansync.Peer) {
 	if !a.isPairedLANPeer(peer.ID) || a.lanHandoffSend.busy() {
 		return
 	}
+	fail := func(message string) {
+		a.lanStatus, a.notice = message, message
+		a.refresh()
+	}
 	pair, deviceID := a.currentLANPair(), a.settings.DeviceID
 	startTask(a, &a.lanHandoff, 5*time.Second, func(ctx context.Context) (lansync.PeerState, error) {
 		return pair.manager.FetchState(ctx, peer)
@@ -626,13 +630,11 @@ func (a *app) pullHandoffFromPeer(peer lansync.Peer) {
 			return
 		}
 		if err != nil {
-			a.lanStatus = "Could not reach the paired device."
-			a.refresh()
+			fail("Could not reach the paired device.")
 			return
 		}
 		if len(st.Queue) == 0 && st.Current == nil {
-			a.lanStatus = "The paired device has nothing playing."
-			a.refresh()
+			fail("The paired device has nothing playing.")
 			return
 		}
 		startTask(a, &a.lanHandoff, 5*time.Second, func(ctx context.Context) (lansync.PeerState, error) {
@@ -642,15 +644,17 @@ func (a *app) pullHandoffFromPeer(peer lansync.Peer) {
 				return
 			}
 			payload := handoffPayload(paused)
-			if err != nil || paused.Playing {
-				a.lanStatus = "Could not hand off playback from the paired device."
-			} else if len(payload.Items) == 0 {
-				a.lanStatus = "The paired device has nothing playing."
-			} else {
+			switch {
+			case err != nil || paused.Playing:
+				fail("Could not hand off playback from the paired device.")
+			case len(payload.Items) == 0:
+				fail("The paired device has nothing playing.")
+			default:
 				a.applyLANHandoff(payload)
+				a.saveLANPeerState(paused)
 				a.lanStatus = "Continuing from " + paused.DeviceName
+				a.refresh()
 			}
-			a.refresh()
 		})
 	})
 }

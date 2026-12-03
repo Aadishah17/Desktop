@@ -54,6 +54,7 @@ func TestMessageLimitUsesEncodedBytes(t *testing.T) {
 type fakeHandler struct {
 	state    PeerState
 	episodes []EpisodeDTO
+	synced   SyncBundle
 }
 
 type unavailableEpisodeHandler struct{ fakeHandler }
@@ -113,6 +114,23 @@ func (f *fakeHandler) ApplySyncBundle(b SyncBundle, authorized func() bool) Sync
 	return b
 }
 
+func (f *fakeHandler) LocalSyncBundle(authorized func() bool) SyncBundle {
+	if !authorized() {
+		return SyncBundle{}
+	}
+	reply := f.synced
+	reply.SenderID = f.state.DeviceID
+	return reply
+}
+
+func (f *fakeHandler) MergeSyncBundle(bundle SyncBundle, authorized func() bool) bool {
+	if !authorized() {
+		return false
+	}
+	f.synced = bundle
+	return true
+}
+
 func TestMDNSPacketRoundtrip(t *testing.T) {
 	pkt := buildServiceResponse(
 		ServiceType,
@@ -157,6 +175,7 @@ func TestPairedControlHandoffAndSync(t *testing.T) {
 			Volume:     0.5,
 		},
 		episodes: []EpisodeDTO{{VideoID: "ep1", PositionMs: 30000, UpdatedAt: 100}},
+		synced: SyncBundle{LocalPlaylists: []PlaylistSyncDTO{{Title: "Local Favorites"}}},
 	}
 	server := testManager(t, "desk-1", h)
 	mgr := testManager(t, "phone-1", nil)

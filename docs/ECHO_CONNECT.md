@@ -32,6 +32,8 @@ Echo Connect syncs automatically every **5 minutes** in the background and suppo
 
 Both **Settings → Echo Connect** views display **Sync Activity / Sync Details** with exact timestamps and a log of what synced.
 
+Update both devices to sync libraries larger than 4 MiB. Updated peers transfer each library snapshot in pages and support up to 32 MiB of library data per device. Pairing with an older secure client still supports small libraries through the original sync endpoint.
+
 Sign in to YouTube Music separately on each device.
 
 ---
@@ -50,4 +52,5 @@ Sign in to YouTube Music separately on each device.
 
 - **Discovery** uses mDNS `_echoconnect._tcp.`. Discovery shows addresses and names. Trust comes from the pairing card you saved.
 - **Playback and sync** use HTTPS with mutual TLS. Each side verifies the other device's pinned certificate and requires it for every application request.
+- **Paged library sync** uses `POST /v1/sync/page`. The initiator uploads its snapshot in order and downloads the peer's snapshot by page number. Each Base64 page carries up to 2 MiB of UTF-8 JSON within the 4 MiB HTTP message limit. Each client validates the full snapshot before merging. Incomplete transfers expire, and unpairing discards staged data.
 - **USB** uses the same HTTPS protocol and certificate checks over ADB forwarding. Automatic USB discovery uses ports `45870` and `45871`. Free them before starting Echo Connect if another process is using them. To set up the default tunnels manually, run `adb forward tcp:45870 tcp:45870` and `adb reverse tcp:45871 tcp:45871` on Desktop.

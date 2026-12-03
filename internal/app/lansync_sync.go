@@ -136,7 +136,7 @@ func (a *app) forceSyncWithPeer(peer lansync.Peer) {
 	}
 	bundle := a.buildLocalSyncBundle()
 	pair := a.currentLANPair()
-	startTask(a, &a.lanSync, 15*time.Second, func(ctx context.Context) (lansync.SyncBundle, error) {
+	startTask(a, &a.lanSync, 2*time.Minute, func(ctx context.Context) (lansync.SyncBundle, error) {
 		return pair.manager.SendSync(ctx, peer, bundle)
 	}, func(reply lansync.SyncBundle, err error) {
 		if !a.sameLANPair(pair, peer.ID) {
@@ -146,6 +146,9 @@ func (a *app) forceSyncWithPeer(peer lansync.Peer) {
 			a.lanStatus = "Could not sync with the paired device."
 			if errors.Is(err, lansync.ErrMessageTooLarge) {
 				a.lanStatus = "The library exceeds Echo Connect’s 4 MiB transfer limit."
+			}
+			if errors.Is(err, lansync.ErrSyncBundleTooLarge) {
+				a.lanStatus = "The library exceeds Echo Connect’s 32 MiB sync limit."
 			}
 			a.appendSyncLog(a.lanStatus)
 		} else {
@@ -159,6 +162,7 @@ func (a *app) buildLocalSyncBundle() lansync.SyncBundle {
 	var local []lansync.PlaylistSyncDTO
 	for _, pl := range a.syncedPlaylists {
 		if !pl.IsSpotify {
+			pl.Tracks = slices.Clone(pl.Tracks)
 			local = append(local, pl)
 		}
 	}

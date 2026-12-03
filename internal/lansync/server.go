@@ -100,7 +100,7 @@ type PlaylistSyncDTO struct {
 	Tracks      []TrackDTO `json:"tracks"`
 }
 
-// SyncBundle is exchanged on POST /v1/sync between paired devices.
+// SyncBundle holds the library content exchanged between paired devices.
 type SyncBundle struct {
 	SenderID         string            `json:"senderId"`
 	SenderName       string            `json:"senderName"`
@@ -120,6 +120,8 @@ type Handler interface {
 	MergeEpisodes(episodes []EpisodeDTO, authorized func() bool) []EpisodeDTO
 	OnPeersChanged(peers []Peer)
 	ApplySyncBundle(bundle SyncBundle, authorized func() bool) SyncBundle
+	LocalSyncBundle(authorized func() bool) SyncBundle
+	MergeSyncBundle(bundle SyncBundle, authorized func() bool) bool
 }
 
 type Manager struct {
@@ -138,6 +140,7 @@ type Manager struct {
 	pair         peerPin
 	pairRevision uint64
 	usb          *Peer
+	syncTransfer *syncTransfer
 }
 
 func NewManager(deviceID, deviceName, platform, identityDir string, handler Handler) (*Manager, error) {
@@ -192,6 +195,7 @@ func (m *Manager) SetPairedPeer(deviceID, fingerprint string) error {
 		m.pair = pair
 		m.pairRevision++
 		m.usb = nil
+		m.clearSyncTransferLocked()
 	}
 	return nil
 }
@@ -332,6 +336,7 @@ func (m *Manager) Stop() {
 	m.mdns = nil
 	m.port = 0
 	m.usb = nil
+	m.clearSyncTransferLocked()
 	m.mu.Unlock()
 
 	if cancel != nil {

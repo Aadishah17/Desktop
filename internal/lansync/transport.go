@@ -21,6 +21,8 @@ const maxMessageBytes = 4 << 20
 // ErrMessageTooLarge reports an Echo Connect request or response over the wire limit.
 var ErrMessageTooLarge = errors.New("Echo Connect message exceeds 4 MiB")
 
+var errPeerRouteNotFound = errors.New("peer returned 404 Not Found")
+
 type pairingSnapshot struct {
 	peerPin
 	revision uint64
@@ -42,6 +44,7 @@ func (m *Manager) newServer(ctx context.Context) *http.Server {
 	mux.HandleFunc("/v1/handoff", m.protected(m.handleHandoff))
 	mux.HandleFunc("/v1/episodes/sync", m.protected(m.handleEpisodesSync))
 	mux.HandleFunc("/v1/sync", m.protected(m.handleSync))
+	mux.HandleFunc(syncPagePath, m.protected(m.handleSyncPage))
 
 	return &http.Server{
 		TLSConfig: &tls.Config{
@@ -67,6 +70,7 @@ func (m *Manager) newServer(ctx context.Context) *http.Server {
 
 type requestAuthorization struct {
 	peerID string
+	revision uint64
 	valid  func() bool
 }
 
@@ -79,7 +83,7 @@ func (m *Manager) protected(handler func(http.ResponseWriter, *http.Request, req
 			return
 		}
 		ctx := r.Context()
-		auth := requestAuthorization{peerID: pair.id, valid: func() bool {
+		auth := requestAuthorization{peerID: pair.id, revision: pair.revision, valid: func() bool {
 			return ctx.Err() == nil && m.currentPair() == pair
 		}}
 		if auth.check(w) {
@@ -177,19 +181,12 @@ func (m *Manager) SyncEpisodes(ctx context.Context, peer Peer, episodes []Episod
 	return out.Episodes, err
 }
 
-func (m *Manager) SendSync(ctx context.Context, peer Peer, bundle SyncBundle) (SyncBundle, error) {
-	bundle.SenderID = m.deviceID
-	var out SyncBundle
-	err := m.request(ctx, peer, http.MethodPost, "/v1/sync", bundle, &out)
-	if err == nil && out.SenderID != peer.ID {
-		err = errUntrustedPeer
-	}
-	return out, err
+func (m *Manager) request(ctx context.Context, peer Peer, method, path string, body, out any) error {
+	return m.requestForPair(ctx, m.currentPair(), peer, method, path, body, out, 5*time.Second)
 }
 
-func (m *Manager) request(ctx context.Context, peer Peer, method, path string, body, out any) error {
-	pin := m.currentPair()
-	if pin.id == "" || pin.id != peer.ID {
+func (m *Manager) requestForPair(ctx context.Context, pin pairingSnapshot, peer Peer, method, path string, body, out any, timeout time.Duration) error {
+	if pin.id == "" || pin.id != peer.ID || m.currentPair() != pin {
 		return errUntrustedPeer
 	}
 	if _, err := netip.ParseAddr(peer.Host); err != nil || peer.Port < 1 || peer.Port > 65535 {
@@ -213,7 +210,7 @@ func (m *Manager) request(ctx context.Context, peer Peer, method, path string, b
 			},
 			DisableKeepAlives: true,
 		},
-		Timeout:       5 * time.Second,
+		Timeout:       timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
@@ -258,6 +255,9 @@ func requestJSON(ctx context.Context, client *http.Client, url, method string, b
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusRequestEntityTooLarge {
 		return ErrMessageTooLarge
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		return errPeerRouteNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("peer returned %s", resp.Status)

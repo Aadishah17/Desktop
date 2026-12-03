@@ -89,7 +89,11 @@ type appLANHandler struct {
 // Marshal inbound work onto the app thread without retaining a stale request
 // when the manager stopped, pairing was revoked, or the UI timed out.
 func lanMain[T any](h *appLANHandler, authorized func() bool, fn func(*app) T) T {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	return lanMainWithin(h, authorized, 2*time.Second, fn)
+}
+
+func lanMainWithin[T any](h *appLANHandler, authorized func() bool, timeout time.Duration, fn func(*app) T) T {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	result := make(chan T, 1)
 	h.a.update(func() {
@@ -251,6 +255,20 @@ func (h *appLANHandler) ApplySyncBundle(bundle lansync.SyncBundle, authorized fu
 		}
 		a.applyIncomingSyncBundle(bundle)
 		return a.buildLocalSyncBundle()
+	})
+}
+
+func (h *appLANHandler) LocalSyncBundle(authorized func() bool) lansync.SyncBundle {
+	return lanMain(h, authorized, (*app).buildLocalSyncBundle)
+}
+
+func (h *appLANHandler) MergeSyncBundle(bundle lansync.SyncBundle, authorized func() bool) bool {
+	return lanMainWithin(h, authorized, 40*time.Second, func(a *app) bool {
+		if !a.isPairedLANPeer(bundle.SenderID) {
+			return false
+		}
+		a.applyIncomingSyncBundle(bundle)
+		return true
 	})
 }
 
